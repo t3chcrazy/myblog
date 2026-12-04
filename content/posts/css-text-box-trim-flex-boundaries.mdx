@@ -1,0 +1,152 @@
+---
+title: "CSS text-box-trim is Baseline now, and it stops at flex containers"
+slug: css-text-box-trim-flex-boundaries
+date: "2026-12-04"
+Category: Web
+dek: "Firefox 154 completed cross-engine support in August 2026. The trim never crosses flex, grid or padded wrappers, so an icon button needs it on the label."
+tags: ["css", "typography", "design-systems", "eslint"]
+appliesTo: "Chrome 133+, Safari 18.2+, Firefox 154+; measured in Chromium 158 with Inter"
+banner: "/banners/css-text-box-trim-flex-boundaries.png"
+bannerAlt: "Engraving of a long wooden plank laid across two sawhorses, a hand saw resting on top and trimmed strips of wood on the floor below."
+---
+
+Firefox 154 shipped `text-box-trim`, `text-box-edge` and the `text-box` shorthand on 2026-08-18, so trimming the space above capitals and below the baseline works in every major engine. The obvious first targets are buttons, badges and headings next to icons, and those are where the property is easiest to misapply. It trims only the first and last line of a block container, and the spec stops it at flex, grid and table boundaries and at any padding or border in between. A button laid out with `display: inline-flex`, a common way to align an icon and a label, ignores `text-box` on itself. Measured in Chromium 158, the declaration fails silently, and the padding you increased to replace the half-leading makes the button 12 px taller. This post maps where the trim reaches, where it beats the old Capsize-style offsets, and how to ship it in the roughly two years before it counts as widely available.
+
+<Primer>
+
+**Assumes you know:** the CSS box model, flex layout, and `@supports` feature queries.
+
+**Key terms**
+
+- **Half-leading:** CSS splits the difference between `line-height` and the font's ascent-plus-descent into two halves and adds one above and one below each line of text. It is why a 16 px label in a 24 px line has space you didn't ask for.
+- **Cap height / alphabetic baseline:** the top of a capital "H" and the line letters sit on. `text-box-edge: cap alphabetic` trims to these two lines.
+- **Block container:** a box that lays its children out in lines or blocks (`display: block`, `inline-block`, `flow-root`, a flex item). A flex or grid container is not one.
+- **Capsize:** a library that computes negative margins from a font's metrics so text occupies only its cap height. It predates `text-box`.
+- **Baseline:** the web-features project's label for interoperability. "Newly available" means all core browsers ship a feature; "widely available" comes 30 months later.
+
+**Read first:** MDN's [`text-box-trim` reference](https://developer.mozilla.org/en-US/docs/Web/CSS/text-box-trim).
+
+</Primer>
+
+## All three engines trim text now, at the font's own metrics
+
+Safari 18.2 was [first to ship Text Box](https://webkit.org/blog/16301/webkit-features-in-safari-18-2/) in December 2024, and [Chrome 133 followed](https://developer.chrome.com/blog/css-text-box-trim) in February 2025. Firefox was the holdout until the [Firefox 154 release](https://www.firefox.com/en-US/firefox/154.0/releasenotes/), "first offered to Release channel users on August 18, 2026". MDN's page now carries the "Baseline 2026, newly available" badge. Under the [Baseline definition](https://web.dev/baseline), widely available follows 30 months later, around February 2029.
+
+The property pair is small. `text-box-trim` says which side to trim (`trim-start`, `trim-end`, `trim-both`); `text-box-edge` says where to cut (`text`, `cap`, `ex` over the text; `text` or `alphabetic` under it). The [spec](https://drafts.csswg.org/css-inline-3/#propdef-text-box-edge) takes `cap` from the font's OpenType `sCapHeight` and `ex` from `sxHeight`. The shorthand `text-box: trim-both cap alphabetic` covers the common case.
+
+The numbers come out exactly as the font defines them. Inter's OS/2 table gives a cap height of 1490 units on a 2048-unit em, which is 29.10 px at 40 px. A paragraph of Inter at `40px/1.5` measures 60 px tall untrimmed and 29.11 px with `text-box: trim-both cap alphabetic` in Chromium 158. Switching to `ex alphabetic` gives 21.84 px, the x-height. Removing that space used to take hand-tuned offsets.
+
+## The trim reaches the first and last line of a block container, and no further
+
+The [spec's `trim-start` definition](https://drafts.csswg.org/css-inline-3/#valdef-text-box-trim-trim-start) is narrow. For block containers it trims "the block-start side of the first formatted line", and "if there is no such line, or if there is intervening non-zero padding or borders, there is no effect." `trim-end` mirrors it for the last line. A note under the same property adds: "Like ::first-line, this property does not apply to, or propagate through, flex, grid, or table formatting contexts."
+
+![Three boxes compared: trimming set on a plain div reaches the paragraph inside it; padding on the paragraph blocks the top trim; trimming set on an inline-flex button does nothing, while trimming set on the label span inside it works.](/diagrams/css-text-box-trim-flex-boundaries-1.svg)
+
+Each of those clauses shows up in measurement. All cases below use Inter at `40px/1.5` in Chromium 158, with `text-box: trim-both cap alphabetic` on the outer element unless noted:
+
+| Structure | Height |
+| --- | --- |
+| `<p>` without trimming | 60 px |
+| `<p>` trimmed | 29.11 px |
+| `<div>` trimmed, containing a plain `<p>` | 29.11 px |
+| `<div>` trimmed, `<p>` with `padding-top: 10px` | 54 px (top not trimmed) |
+| `<div>` trimmed, containing a `display: flex` wrapper | 60 px |
+| `display: grid` container trimmed | 60 px |
+| Three-line `<p>`, untrimmed / trimmed | 180 px / 149.11 px |
+
+Trimming passes down through ordinary blocks, so a trimmed card body reaches the first paragraph inside it. Any padding or border on that path blocks the side it sits on. In the padded case the bottom was still trimmed and the top was not. Trimming never touches interior lines: the three-line paragraph loses about 31 px in total, the same as a single line, and `line-height` still sets the rhythm between lines. The element's own padding is not "intervening". A trimmed `<div>` with `padding: 10px` measured 49.11 px, which is 29.11 px of text plus 20 px of padding.
+
+## Icon buttons need the trim on the label, and the icon then sets the height
+
+The Chrome team's introductory post shows `button { text-box: trim-both cap alphabetic; padding: 10px; }`. That works for a default `<button>`, which computes to `display: inline-block` and is a block container. Make the button `inline-flex` and its label text becomes a flex item that the trim never reaches.
+
+The following CSS was measured in Chromium 158 for a 16 px Inter label with `line-height: 1.5` and `border: 0`:
+
+```css
+.button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font: 500 1rem/1.5 Inter, sans-serif;
+  border: 0;
+  padding: 0.375rem 1rem; /* 6px, plus ~6px of half-leading and ascender space */
+}
+
+@supports (text-box: trim-both cap alphabetic) {
+  .button > .label {
+    text-box: trim-both cap alphabetic; /* the flex item is a block container */
+  }
+  .button {
+    padding-block: 0.75rem; /* 12px from the cap line and baseline to the edge */
+  }
+}
+```
+
+| Variant | Button height | Cap line to top edge |
+| --- | --- | --- |
+| Fallback (no `text-box`) | 36 px | ≈12.2 px (6 px padding + 6.18 px of half-leading and ascender) |
+| Trim on `.label` | 35.64 px | 12 px |
+| Trim on `.button` itself, same padding | 48 px | ≈18.2 px (label untrimmed) |
+| Trim on `.label`, with a 16 px icon | 40 px | 14.17 px |
+
+Putting `text-box` on the flex container changes nothing, and the larger padding meant to replace the half-leading then adds 12 px. The declaration is not rejected either: `getComputedStyle()` on the button still reports `textBoxTrim: "trim-both"`, so a style audit sees it applied.
+
+The last row shows the second trap. Once the label is trimmed to its 11.64 px cap height, a 16 px icon is the tallest flex item and sets the button's height. The cap line is centred in 16 px of content, so it lands 14.17 px from the edge, not 12. Sizing the padding against the icon fixes it: `padding-block: calc(0.75rem - (16px - 1cap) / 2)`, using the `cap` unit, measured 35.63 px with the cap line 11.98 px from the edge. The alternative is to accept different padding for icon buttons and text-only buttons.
+
+## Font metrics are where text-box-trim beats Capsize-style offsets
+
+Before `text-box`, the precise option was Capsize. Its `createStyleObject` turns font metrics into a pair of negative margins on pseudo-elements. With `@capsizecss/core` 4.1.3 and Inter's metrics from `@capsizecss/metrics` 4.5.0:
+
+```js
+import { createStyleObject } from "@capsizecss/core";
+import inter from "@capsizecss/metrics/inter";
+
+createStyleObject({ fontSize: 40, leading: 60, fontMetrics: inter });
+// {
+//   fontSize: "40px", lineHeight: "60px",
+//   "::before": { content: "''", marginBottom: "-0.3862em", display: "table" },
+//   "::after":  { content: "''", marginTop: "-0.3862em", display: "table" }
+// }
+```
+
+In Chromium 158 that produced a 29.13 px box against `text-box`'s 29.11 px, so for the font it was computed from, Capsize is as accurate. The difference appears when the font changes. The offsets are fixed numbers for Inter at that line height. Rendered in Liberation Serif, a stand-in for a web font that failed to load, the Capsize box stayed at 29.13 px while the serif's cap height is 26.19 px; `text-box` measured 26.19 px because it reads the metrics of the font in use. The spec covers fonts that lack the data: ["if the requisite metrics are missing from a font, the UA must synthesize them"](https://drafts.csswg.org/css-inline-3/#baseline-synthesis-fonts). DejaVu Sans ships a version 1 OS/2 table with no `sCapHeight` field, and Chromium trimmed it to 29.16 px, the exact top of its "H" glyph.
+
+The other gain is that nothing is precomputed per line height. Capsize's margin for Inter at 40 px is `-0.2362em` at a 48 px leading, `-0.3862em` at 60 px and `-0.6362em` at 80 px, so every line-height token needs its own pair; `text-box` recomputes the half-leading itself.
+
+## Limitations: inline boxes, clipping and the compat data
+
+The engines still disagree on corners of the feature. The Mozilla intent to ship, quoted in [bug 2050141](https://bugzilla.mozilla.org/show_bug.cgi?id=2050141), lists them: Gecko alone supports the `ideographic` and `ideographic-ink` edges for CJK text; WebKit does not trim multi-column containers; Gecko and WebKit do not trim `line-clamp`ed boxes; and "Gecko supports trimming of inline boxes, which is supported by WebKit but not by Blink." [MDN's compat data](https://github.com/mdn/browser-compat-data/blob/main/css/properties/text-box-trim.json) still lists Chrome without inline-box support and marks Safari's (from 26.5) as partial, failing in vertical writing modes. In Chromium 158 an inline `<span>` with `text-box` did shrink its background from 49 px to 29.11 px, so the data may lag the browser. In that test the surrounding line stayed 60 px tall, since trimming an inline box does not shrink its line, and engine support is too uneven to rely on.
+
+Trimmed text overflows its box. With `cap alphabetic`, descenders and accents sit outside the border box, and the spec says this overflow ["is handled the same as content that would overflow the box"](https://drafts.csswg.org/css-inline-3/#propdef-text-box-trim). Combined with `overflow: hidden`, a common way to truncate labels, a trimmed "g" lost its tail and rendered like a "q" in testing. Use `text-box-edge: cap text` when the bottom of the box needs to clear descenders, or move the clipping to a wrapper with padding.
+
+The Baseline metadata also disagrees. The [web-features explorer](https://web-platform-dx.github.io/web-features-explorer/features/text-box/) still reports "Limited availability … blocked since February 2025 by Firefox", because MDN's entry for the [`<text-edge>` value type](https://github.com/mdn/browser-compat-data/blob/main/css/types/text-edge.json) still records Firefox's rendering as unimplemented. Tooling that reads per-property data is more current: the data bundled with `@eslint/css` 2.0.1 classifies the three properties as newly available in 2026.
+
+## Ship it inside @supports, with padding tuned for both paths
+
+Until 2029, some users will be on Firefox before 154 or Safari before 18.2. As the [WebKit team notes](https://webkit.org/blog/16301/webkit-features-in-safari-18-2/), browsers without support fall back to the older behaviour, which is safe on its own. The risk is the padding. Trimmed text needs more of it than untrimmed text, so an unguarded stylesheet gives older browsers the half-leading plus the larger padding: the 48 px button from the table, with its cap line about 18 px from the edge, and nothing tells you. The `@supports` block in the button example keeps the two paths consistent: the fallback measured 36 px and the trimmed version 35.64 px.
+
+The guard also keeps the ESLint CSS plugin's `use-baseline` rule quiet. At its default `available: "widely"`, ESLint 10.16.0 with `@eslint/css` 2.0.1 reports `Property 'text-box' is not a widely available baseline feature` for a bare declaration and passes the same declaration inside `@supports`, as the [rule documentation](https://github.com/eslint/css/blob/main/docs/rules/use-baseline.md) describes:
+
+```js
+// eslint.config.mjs
+import css from "@eslint/css";
+
+export default [
+  {
+    files: ["**/*.css"],
+    plugins: { css },
+    language: "css/css",
+    rules: { "css/use-baseline": "error" },
+  },
+];
+```
+
+Setting `available: "newly"` also silences the error, but it does so for every feature in the codebase. Prefer the guard.
+
+A checklist for adopting `text-box`:
+
+1. Put the declaration on the element whose box should end at the cap line, and confirm that element is a block container. In a flex or grid component, that means the label span, not the component root.
+2. Remove padding and borders between that element and the text, or move the trim inside them.
+3. Wrap the trim and the larger padding it needs in one `@supports (text-box: trim-both cap alphabetic)` block, and set the fallback padding to match the untrimmed half-leading of your font.
+4. Re-measure any component with an icon taller than the cap height, because the icon now sets the height.
+5. Check trimmed elements for `overflow: hidden` before descenders get clipped.
