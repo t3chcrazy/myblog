@@ -1,0 +1,146 @@
+---
+title: "Vite 8 and Rolldown: the plugin breakage that doesn't fail the build"
+slug: vite-8-rolldown-silent-plugin-breakage
+date: "2026-12-01"
+Category: Web
+dek: "Vite 8's migration guide lists the Rollup hooks and options Rolldown drops. Tested on 8.4.0, most of them are skipped without an error or a warning."
+tags: ["vite", "rolldown", "tooling", "javascript"]
+appliesTo: "Vite 8.4.0 (Rolldown 1.3.4) vs. Vite 7.3.8 (Rollup 4.69.1), Node.js 22.23"
+banner: "/banners/vite-8-rolldown-silent-plugin-breakage.png"
+bannerAlt: "Engraving of two workmen fitting a cast-iron printing press onto its base, with two leather drive belts hanging loose from its pulleys."
+---
+
+Vite 8 replaced Rollup and esbuild with Rolldown and Oxc, and its [migration guide](https://vite.dev/guide/migration#rolldown) is thorough about what changed: unsupported hooks, a new CommonJS interop rule, a no-op `commonjsOptions`, hooks that no longer run in parallel. What the guide doesn't say is how each of those changes shows up in a build. Running the same plugins and config through Vite 7.3.8 and Vite 8.4.0 gives an uncomfortable answer: of ten plugin-facing differences tested, one fails the build, one prints a warning, and the other eight produce a clean build whose output or timing is different. With 8.4.0 out since [26 November](https://github.com/vitejs/vite/blob/main/packages/vite/CHANGELOG.md) and Rolldown having closed `resolveImportMeta` support as "not planned" earlier that month, a plugin-heavy project upgrading now can't rely on the build log to tell it what broke.
+
+<Primer>
+
+**Assumes you know:** what a bundler plugin is, and Vite's `vite build` and config file.
+
+**Key terms**
+
+- **Rolldown:** a Rust bundler written to replace both Rollup and esbuild inside Vite. It implements Rollup's plugin API, with documented gaps.
+- **Oxc:** the Rust parser, transformer and minifier that Vite 8 uses where it used esbuild.
+- **Plugin hook:** a function a plugin exports (`load`, `transform`, `renderChunk`) that the bundler calls at a fixed stage. Rollup classes each hook as `first`, `sequential` or `parallel`.
+- **CJS interop:** the rules for what `import x from 'pkg'` returns when `pkg` is CommonJS. The ambiguous case is a module that sets `__esModule` and also exports `default`.
+- **Module type:** Rolldown's label for how to parse a module (`js`, `json`, `text`, …), picked from the file extension unless a plugin overrides it.
+
+**The story so far:** Vite 7 ran esbuild in development and Rollup for production builds. The `rolldown-vite` package let teams try Rolldown on Vite 7 before 8.0 shipped on 12 March 2026.
+
+**Read first:** the official [Migration from v7](https://vite.dev/guide/migration) guide.
+
+</Primer>
+
+## Most Rollup incompatibilities in Vite 8 make no noise
+
+The test fixture is a small `"type": "module"` app with a dynamic import, a CommonJS dependency and a `.txt` file, built through Vite's JavaScript `build()` API with a logger that records every warning. Each probe is one plugin or one config key from the migration guide's list. The results:
+
+| Probe | Vite 7.3.8 | Vite 8.4.0 | Signal on 8.4.0 |
+| --- | --- | --- | --- |
+| `output.manualChunks` as an object | vendor chunk emitted | `TypeError: manualChunks is not a function` | build fails |
+| Assigning `bundle['extra.txt']` in `generateBundle` | file written | file missing | warning |
+| `resolveImportMeta` hook | called, output patched | never called | none |
+| `renderDynamicImport` hook | called, output patched | never called | none |
+| CJS `default` import from a `type: module` package | `exports.default` | whole `module.exports` object | none |
+| `build.commonjsOptions` | changes interop | ignored | none |
+| `load` returning JS for a `.txt` id | JS module | the JS source as a string | none |
+| Two async `buildStart` hooks of 1 s each | ~1.15 s | ~2.10 s | none |
+| Two async `writeBundle` hooks of 1 s each | ~1.14 s | ~2.07 s | none |
+| Comment in a function body seen by `renderChunk` | present | stripped | none |
+
+![Ten Rollup-era plugin behaviours tested on Vite 8.4.0, sorted by what the build reports: only object-form manualChunks fails the build, only assigning into the bundle object warns, and eight changes build cleanly with different output or timing.](/diagrams/vite-8-rolldown-silent-plugin-breakage-1.svg)
+
+Several Rollup idioms carried over unchanged: deleting a chunk from the bundle object, rewriting `chunk.code` in `generateBundle`, `this.parse`, and module `meta` round-tripping through `getModuleInfo`. The function form of `manualChunks` still works, with no runtime deprecation notice, though Rolldown added a `rolldown-runtime` chunk next to the vendor chunk.
+
+TypeScript catches part of the silent column. An object literal typed as Vite's `Plugin` that declares `resolveImportMeta` fails with `TS2353`, because Rolldown's plugin type no longer has the key. A third-party plugin shipped as JavaScript, or typed against Rollup's `Plugin`, gets no such check.
+
+## Two output hooks are never called, and one will stay that way
+
+Rolldown's plugin documentation lists [three Rollup hooks it does not support](https://rolldown.rs/apis/plugin-api): `shouldTransformCachedModule` among the build hooks, and `resolveImportMeta` and `renderDynamicImport` among the output hooks. Vite 8 accepts a plugin that defines them and never calls them, without a warning (the test exercised the two output hooks; `shouldTransformCachedModule` only matters with Rollup's build cache). A `resolveImportMeta` that rewrote `import.meta.url` on Vite 7 leaves the original expression in place on Vite 8; a `renderDynamicImport` that wrapped `import()` in a loader function leaves a plain `import()`.
+
+The maintainers have said what to do instead. On the [`resolveImportMeta` issue](https://github.com/rolldown/rolldown/issues/1010), closed as not planned on 3 November 2026, Rolldown team member hyfdev had written in October 2025: "It's hard and not worth to support it. If you have requirement, just write a custom plugin using `transform` to it." The [`renderDynamicImport` issue](https://github.com/rolldown/rolldown/issues/4532) is still open, with the same advice to use "regex and transform hook". A minimal replacement for a `resolveImportMeta` that pinned `import.meta.url`, tested on both versions:
+
+```js
+// vite.config.js — runs on Vite 7 and Vite 8
+export default {
+  plugins: [
+    {
+      name: 'import-meta-url',
+      transform: {
+        filter: { code: 'import.meta.url' },
+        handler(code) {
+          return code.replaceAll('import.meta.url', JSON.stringify('https://cdn.example.com/app.js'))
+        },
+      },
+    },
+  ],
+}
+```
+
+The string replacement is the crude version: it also rewrites matches inside string literals and comments, and returns no source map. A production plugin should walk the AST from `this.parse` and edit with `magic-string`. The `filter` object lets Rolldown skip the JavaScript call for modules that don't contain the expression; Rolldown's own [explanation of hook filters](https://rolldown.rs/in-depth/why-plugin-hook-filter) puts the cost of unfiltered plugins at up to 3-4x the build time with ten of them.
+
+## CommonJS defaults and module types change values, not the build
+
+The CommonJS change is the one most likely to reach production. Vite 8 resolves `import x from 'cjs-pkg'` to the whole `module.exports` object when, among other [conditions in the migration guide](https://vite.dev/guide/migration#consistent-commonjs-interop), "the closest `package.json` for the importer has a `type` field set to `module`". Every template in [`create-vite`](https://github.com/vitejs/vite/tree/main/packages/create-vite) 9.4.0 sets it. Rollup's CommonJS plugin returned `module.exports.default` for a module that sets `__esModule: true` and exports a `default`, as transpiled TypeScript and Babel packages do. The fixture's dependency is exactly that shape:
+
+```js
+// node_modules/cjs-dep/index.js
+Object.defineProperty(exports, '__esModule', { value: true })
+exports.default = 'the-default-export'
+exports.named = 'named'
+```
+
+Logging `import dep from 'cjs-dep'` printed `the-default-export` on Vite 7.3.8 and `{ default: 'the-default-export', named: 'named' }` on Vite 8.4.0. Nothing in the build output hinted at it. Setting [`legacy.inconsistentCjsInterop: true`](https://vite.dev/guide/migration#consistent-commonjs-interop) restored the string, and is itself deprecated. The old escape hatch, `build.commonjsOptions`, is [listed as a no-op](https://vite.dev/guide/migration#other-related-deprecations): `defaultIsModuleExports: true` changed the result on Vite 7 and did nothing on Vite 8. Rolldown's [CJS bundling notes](https://rolldown.rs/in-depth/bundling-cjs#ambiguous-default-import-from-cjs-modules) give the full rule, including a fallback the Vite guide omits: a module that sets `__esModule` without its own `default` property gets `module.exports`.
+
+Module types fail the same quiet way. Rolldown [picks a module's type from its file extension](https://rolldown.rs/in-depth/module-types), so a `load` hook that returns JavaScript for a `.txt` id has its output treated as text. The fixture's import resolved to the literal string `export default "LOADED"` on Vite 8.4.0, where Vite 7 produced `"LOADED"`. Adding `moduleType: 'js'` to the hook's return value, as the [migration guide's example](https://vite.dev/guide/migration#module-type-support-and-auto-detection) shows, fixes it. Any plugin that turns YAML, Markdown, GraphQL or text files into JavaScript is a candidate.
+
+## Parallel hooks now queue, and `renderChunk` sees less
+
+Rollup's documentation marks `buildStart` and `writeBundle` as [`async, parallel`](https://rollupjs.org/plugin-development/#build-hooks): a slow hook in one plugin doesn't hold up the same hook in the next. The Vite guide says plainly that "all parallel hooks in Rollup work as sequential hooks" under Rolldown. Two plugins that each await one second in `buildStart` took about 1.15 s on Vite 7 and 2.10 s on Vite 8; `writeBundle` behaved the same, and setting `sequential: false` explicitly made no difference. For a build with several plugins that upload source maps, write manifests or warm caches in `writeBundle`, those waits now add up. Rolldown's [plugin docs](https://rolldown.rs/apis/plugin-api#sequential-hook-execution) present the upside: a `writeBundle` that depends on another plugin's output no longer needs `sequential: true`.
+
+Output hooks also see different input. Rolldown removes comments [before `renderChunk`](https://vite.dev/guide/migration#advanced) rather than after, so a `/* … */` inside a function body that Vite 7 passed to `renderChunk` was gone on Vite 8. Plugins that look for marker comments at that stage, such as license collectors or tools that inject code at a placeholder, find nothing and do nothing. The bundle object is also stricter: assigning a new key in `generateBundle` produced Vite's only warning in the test, "This plugin assigns to bundle variable… This will be ignored", and the file was not written. `this.emitFile()` is the supported route in both bundlers.
+
+## Where the test stops, and when to stay on Vite 7
+
+The fixture is small and synthetic. It exercises one example of each documented difference, not every plugin in the ecosystem, and it covers `vite build` only; the dev server has its own pipeline. Timings are from a sandbox and show the shape of the change, not a benchmark. Vite's own [announcement](https://vite.dev/blog/announcing-vite8) reports that "most existing Vite plugins work out of the box", and that is consistent with these results: the breakage is concentrated in plugins written against Rollup's less common hooks and in CommonJS-heavy dependency trees.
+
+The other differences are documented ones the test didn't probe: no `system` or `amd` output formats, no lowering of native decorators by Oxc, no ES5 output from `plugin-legacy`, and Rolldown's per-output build hooks. A project that depends on any of these has no Vite 8 path yet. The intermediate `rolldown-vite` package keeps Vite 7's other behaviour while swapping the bundler, which isolates bundler problems from the rest of the upgrade.
+
+Vite 8.4.0 improves the diagnosis when something does throw: hook errors now [carry the plugin's name](https://github.com/vitejs/vite/blob/main/packages/vite/CHANGELOG.md#840-2026-11-26) and plugin messages are kept as thrown. It does nothing for the silent cases, and none of the opt-in warnings under Vite's `future` option, as listed in its 8.4.0 type definitions, cover Rollup compatibility.
+
+## Run an audit before the upgrade, then diff the output
+
+Because the build won't flag these changes, put the checks into the build. This plugin warns about hooks Vite 8 never calls and about a `commonjsOptions` the user set; it reads the user config in `config` because the resolved config always contains a default `commonjsOptions`:
+
+```js
+// rolldown-audit.js — tested on Vite 8.4.0
+const IGNORED_HOOKS = ['resolveImportMeta', 'renderDynamicImport', 'shouldTransformCachedModule']
+
+export function rolldownAudit() {
+  let userSetCommonjs = false
+  return {
+    name: 'rolldown-audit',
+    config(userConfig) {
+      userSetCommonjs = userConfig.build?.commonjsOptions !== undefined
+    },
+    configResolved(config) {
+      for (const plugin of config.plugins) {
+        const hooks = IGNORED_HOOKS.filter((hook) => hook in plugin)
+        if (hooks.length) {
+          config.logger.warn(`[rolldown-audit] ${plugin.name}: ${hooks.join(', ')} is never called`)
+        }
+      }
+      if (userSetCommonjs) {
+        config.logger.warn('[rolldown-audit] build.commonjsOptions is a no-op in Vite 8')
+      }
+    },
+  }
+}
+```
+
+The rest needs a comparison rather than a lint:
+
+1. Add `rolldownAudit()` and fix or replace every plugin it names.
+2. Build on Vite 7 and on Vite 8 and diff the emitted chunks; a `default` that became an object, or a module that became a string, shows up as a changed value.
+3. Grep every in-house plugin's `load` and `transform` hooks that handle non-JavaScript extensions, and add `moduleType: 'js'`.
+4. Time the build with and without `writeBundle`-heavy plugins, and move independent work into one plugin that awaits it with `Promise.all`.
+5. Treat `legacy.inconsistentCjsInterop` as a bridge with an end date, and fix or report each package it was covering for.
