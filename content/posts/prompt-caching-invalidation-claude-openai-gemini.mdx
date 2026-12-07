@@ -1,0 +1,145 @@
+---
+title: "Prompt caching: one edit, three different blast radii"
+slug: prompt-caching-invalidation-claude-openai-gemini
+date: "2026-12-07"
+Category: AI
+dek: "A tool, system-prompt or reasoning-effort edit invalidates different amounts of cache on Claude, OpenAI and Gemini, and usage fields count hits differently."
+tags: ["llm-apis", "caching", "performance", "reliability"]
+appliesTo: "Claude API docs (anthropic-version 2026-10-21), OpenAI GPT-5.6 and later, Gemini 4 / Interactions API; docs read December 2026"
+banner: "/banners/prompt-caching-invalidation-claude-openai-gemini.png"
+bannerAlt: "Engraving of an open brass pocket watch lying beside a stack of two wooden crates."
+related: ["agentic-loops-three-sdks-termination-contracts", "structured-outputs-schema-subsets-llm-apis"]
+---
+
+All three major LLM APIs tell you to keep the prompt prefix stable, and none of them tells you the same thing about what a given edit costs. Swapping one tool definition wipes the whole cache on Claude, a system-prompt edit spares the tools on Gemini, and a `reasoning.effort` change on OpenAI can rewrite the prefix without touching a single token you wrote. The same hit-rate dashboard also reads three usage objects whose fields mean different things. This post lays out the invalidation rules side by side, shows why a broken cache costs more than no cache on providers that charge for writes, and ends with a normaliser you can run against all three.
+
+<Primer>
+
+**Assumes you know:** how to call a chat or responses API with tools and a system prompt, and what a token is.
+
+**Key terms**
+
+- **Prefix cache:** the provider stores the model's internal state for the start of a prompt and reuses it when a later request begins with the identical tokens. Matching is exact and ends at the first token that differs.
+- **Breakpoint:** a marker (Anthropic's `cache_control`, OpenAI's `prompt_cache_breakpoint`) that says where a cached prefix should end.
+- **Cache write / read:** the first request that stores a prefix is a write; later requests that reuse it are reads. Some providers bill writes at a premium and reads at a discount.
+- **TTL:** how long an unused entry survives before it is evicted.
+- **Rendered prompt:** the provider serialises tools, system text, settings and history into one token sequence. Parameters you never think of as "prompt" can land inside it.
+
+**Read first:** [Agentic loops: three SDKs, three answers to 'when does it stop?'](/agentic-loops-three-sdks-termination-contracts), since long tool loops are where cache hit rate decides the bill.
+
+</Primer>
+
+## Every provider matches a prefix, so order is the whole game
+
+OpenAI's docs put the rule in one sentence: "Cache reuse requires the entire rendered prefix to match." Claude's [prompt caching docs](https://platform.claude.com/docs/en/build-with-claude/prompt-caching#structuring-your-prompt) say the cache follows the order `tools`, `system`, `messages`, and that "changes at each level invalidate that level and all subsequent levels." Google's [caching guide](https://aistudio.google.com/docs/caching) gives the practical version: keep static fields at the top and volatile fields at the end, because the first token that differs between two requests breaks the cache for everything after it.
+
+Where the vendors differ is how much of an edit falls on the early side of that line. The table collects what each doc says. A blank cell means the page does not say.
+
+| Change | Claude | OpenAI (GPT-5.6+) | Gemini 4 (Interactions API) |
+| --- | --- | --- | --- |
+| Add, remove or edit a tool | Invalidates tools, system and messages | Listed as breaking reuse: "tool names, descriptions, schemas, ordering, or tool-specific instructions" | Adding, removing or reordering tools invalidates what serialises after them |
+| Edit the system prompt | System and messages | Breaks reuse from the changed token onward | Invalidates history below it; the tool prefix survives |
+| Change `tool_choice` | Messages only | Use `tool_choice: "none"` or `allowed_tools` instead of removing tools | Not stated |
+| Change reasoning or thinking settings | Messages; tools and system too on some models | `reasoning.effort` "can change model-side reasoning instructions" | `thinking_level` "invalidates 100% of the prefix because it serializes first" |
+| Add or remove an image | Messages | Not listed as an invalidator | Not stated |
+
+Sources: the Claude [invalidation table](https://platform.claude.com/docs/en/build-with-claude/prompt-caching#what-invalidates-the-cache), OpenAI's [prompt caching guide](https://developers.openai.com/api/docs/guides/prompt-caching) and Google's [caching guide](https://aistudio.google.com/docs/caching), all read in December 2026. None of the three pages carries a publication date.
+
+Two rows deserve a second look. Gemini is the only one of the three whose docs say a system-prompt edit leaves the tool prefix intact. Reasoning settings are the hazard everywhere, because each vendor renders them into the prompt. Claude's docs say changing the thinking configuration "always invalidates message blocks," and whether it also takes out tools and system depends on the model.
+
+![Prefix order and blast radius. On Claude the order is tools, system, messages, so a tool edit invalidates all three while a system edit spares the tools. On Gemini 4 the thinking level serialises first, so changing it invalidates the entire prefix.](/diagrams/prompt-caching-invalidation-claude-openai-gemini-1.svg)
+
+## A broken cache costs more than no cache
+
+Caching is sold as a discount on reads, but on two of the three providers it is also a surcharge on writes. Claude bills 5-minute writes at 1.25x the base input price, 1-hour writes at 2x and reads at 0.1x, per the [pricing section](https://platform.claude.com/docs/en/build-with-claude/prompt-caching#pricing); some newer models read at 0.05x or 0.025x. OpenAI charges for writes on GPT-5.6 and later too: the guide gives 1.25x for the default 30-minute lifetime, and an October 20, 2026 [changelog entry](https://developers.openai.com/api/docs/changelog) sets 12-hour writes at 2.5x. Gemini's docs say implicit caching has "no storage fees and no cache-write surcharges," with cached input at 95% off on Gemini 4.
+
+The arithmetic follows directly. On Claude, one write plus one read costs 1.25 + 0.1 = 1.35 prefix-units against 2.0 uncached, so a prefix pays for itself after a single reuse inside the TTL. A prefix that is rewritten on every request costs 1.25 each time, 25% more than never caching. That is the failure mode behind LiteLLM's July 2026 [incident report](https://docs.litellm.ai/blog/bedrock-invoke-prompt-caching-incident). A change in versions 1.91.0 and 1.91.1 moved every `role: "system"` entry from `messages` into the top-level `system` field on the Bedrock Invoke path. Claude Code sends a mid-conversation system message about every third turn, so each one invalidated the cached prefix. Per LiteLLM, "warm-session cache hit rates dropped from roughly 90% to 25-45% and team daily spend rose 2-3x." Requests still returned 200 with correct completions. The post says the only signal was cache-read token counts, which nothing in CI measured.
+
+The cost of silence also runs the other way. Below the minimum cacheable length, Claude processes the request uncached and, in the docs' words, "no error is returned." Minimums are 512 to 4,096 tokens depending on the Claude model, 1,024 on OpenAI's GPT-5.6 and later, and 4,096 on Gemini 4 and 3 (2,048 on 2.5). Vercel's [provider comparison](https://vercel.com/i/prompt-caching-across-providers) gives different Gemini minimums in its text and its table, so this post uses Google's own page.
+
+## Put changes in messages, not in the prefix
+
+The Claude Code team's April 2026 post, [Prompt caching is everything](https://claude.dev/blog/lessons-from-building-claude-code-prompt-caching-is-everything/), is the most useful production account of keeping the prefix intact. Its rules reduce to four:
+
+1. **Do not edit the prefix to deliver news.** The team lists timestamps in the static system prompt, non-deterministic tool ordering and changing a tool's parameters as past cache breakers. Updates go into the next user message or tool result inside a `<system-reminder>` tag.
+2. **Keep every tool in the request on every turn.** Plan mode is implemented with `EnterPlanMode` and `ExitPlanMode` tools rather than by swapping in a read-only tool set, so "the tool definitions never change." For large tool catalogues they send stubs with `defer_loading: true` and load schemas on demand.
+3. **Fork with the parent's exact prefix.** A naive summarisation call uses a different system prompt and no tools, so "the prefixes diverge at the very first token." Compaction reuses the parent's system prompt, context and tool definitions and appends the compaction prompt as a final user message.
+4. **Alert on hit rate.** The post says the team runs alerts on it and declares SEVs when it drops.
+
+OpenAI's guide arrives at the same place. It advises `tool_choice: "none"` or `allowed_tools` instead of removing tools, and on supported GPT-6 and later models says to "append a format update to keep the original schema in the prefix" rather than replace a structured-output schema (see [the schema-subset comparison](/structured-outputs-schema-subsets-llm-apis) for why schemas differ per provider). For reasoning, it recommends leaving top-level `reasoning.effort` alone and appending a `configuration_update` item to change effort mid-conversation. The Gemini equivalent is to "keep `system_instruction` static and pass volatile metadata in the final user message."
+
+## The controls differ more than the rules
+
+GPT-5.6 added explicit breakpoints, so OpenAI now sits between Claude's explicit model and Gemini's implicit one. The guide describes implicit mode as placing a breakpoint "at the end of the latest eligible message," and explicit-only mode as a way "to avoid unnecessary cache writes for changing suffixes." Because writes are billed, that matters: an implicit breakpoint at the end of a volatile final message pays the write premium for tokens that will never be reused. This excerpt, trimmed from the guide's own example, marks only the stable block:
+
+```json
+{
+  "model": "gpt-6.2-sol",
+  "prompt_cache_options": { "mode": "explicit" },
+  "input": [
+    {
+      "role": "developer",
+      "content": [{
+        "type": "input_text",
+        "text": "Stable instructions and shared reference material...",
+        "prompt_cache_breakpoint": { "mode": "explicit" }
+      }]
+    },
+    { "role": "developer", "content": "Dynamic developer instructions, such as timestamps..." },
+    { "role": "user", "content": "The user's current question..." }
+  ]
+}
+```
+
+Claude's automatic caching, a single top-level `cache_control`, moves the breakpoint forward as a conversation grows, but its lookback window is 20 blocks. The docs warn that a conversation which grows 20 or more blocks past the last write misses the entry, and recommend a second breakpoint closer to that position. OpenAI's `prompt_cache_options.prewarm: true` writes a prefix without generating output and bills it at the write rate. Gemini's explicit `caches.create` remains for Gemini 3 and 2.5 models; the Gemini 4 migration guidance says to remove it.
+
+Lifetimes also diverge. Claude defaults to 5 minutes, refreshed on each use, with a 1-hour option. OpenAI's 30-minute default (GPT-5.6 and later) extends to 12 hours at higher write cost; for earlier models, an April 24, 2026 changelog entry says GPT-5.5 caching "only works with extended prompt caching." Gemini offers a "best-effort" TTL of up to 24 hours in memory, with no guarantee. For a workload that sends a request every ten minutes, the Claude default misses every time and pays 1.25x on each request, while the 1-hour tier pays 2x once and then 0.1x per read.
+
+## One hit-rate formula, three usage shapes
+
+A dashboard that divides "cached tokens" by "input tokens" gives a wrong answer on Claude. The Claude docs define `input_tokens` as tokens "not read from or used to create a cache," and give `total_input_tokens = cache_read_input_tokens + cache_creation_input_tokens + input_tokens`. OpenAI's guide does the opposite: `input_tokens` is the total, with `cached_tokens` and `cache_write_tokens` counted inside it, so ordinary input is `12000 - 4000 - 7000` in the docs' example. Gemini's Interactions API reports `usage.total_cached_tokens` and `usage.total_input_tokens`, and Google's migration note says to read these instead of `cached_content_token_count`.
+
+This TypeScript maps all three to one shape and prices a request against the base input rate. It was run under Bun 1.4.4 against the usage objects from each provider's docs; the Gemini numbers are made up, as the docs give none.
+
+```ts
+type Norm = { total: number; read: number; write: number; fresh: number };
+
+const fromAnthropic = (u: {
+  input_tokens: number;
+  cache_read_input_tokens: number;
+  cache_creation_input_tokens: number;
+}): Norm => ({
+  total: u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens,
+  read: u.cache_read_input_tokens,
+  write: u.cache_creation_input_tokens,
+  fresh: u.input_tokens, // excludes reads and writes
+});
+
+const fromOpenAI = (u: {
+  input_tokens: number;
+  input_tokens_details: { cached_tokens: number; cache_write_tokens?: number };
+}): Norm => {
+  const read = u.input_tokens_details.cached_tokens;
+  const write = u.input_tokens_details.cache_write_tokens ?? 0;
+  return { total: u.input_tokens, read, write, fresh: u.input_tokens - read - write };
+};
+
+const fromGemini = (u: { total_input_tokens: number; total_cached_tokens: number }): Norm => ({
+  total: u.total_input_tokens,
+  read: u.total_cached_tokens,
+  write: 0, // implicit caching has no write surcharge
+  fresh: u.total_input_tokens - u.total_cached_tokens,
+});
+
+const hitRate = (n: Norm) => n.read / n.total;
+const relativeCost = (n: Norm, readMult: number, writeMult: number) =>
+  (n.fresh + n.read * readMult + n.write * writeMult) / n.total;
+```
+
+On Claude's documented example (2,048 fresh, 1,800 read, 248 written) the hit rate is 0.439, and the request costs 0.62 of the uncached price at 0.1x reads and 1.25x writes. A broken cache shows up as `relativeCost` above 1.0, which a hit-rate chart alone can hide when writes rise at the same time.
+
+## What this does not cover, and what to do
+
+Every figure above comes from vendor documentation or from write-ups by the vendors and their integrators; none is an independent benchmark. The docs also have gaps: Gemini's page does not say how model-version changes affect a cache, and OpenAI's page does not describe what Prompt Cache Diagnostics reports. Cache routing adds noise as well. OpenAI's older [Prompt Caching 201 cookbook](https://developers.openai.com/cookbook/examples/prompt_caching_201), now marked as covering only models before GPT-5.6, reported one customer raising its hit rate from 60% to 87% with a stable `prompt_cache_key`, and said traffic above about 15 requests per minute per prefix can overflow to other machines. Treat all such numbers as one team's results.
+
+Before shipping an agent, do three things. First, log the normalised hit rate and `relativeCost` per request and alert on a drop, as the LiteLLM and Claude Code accounts both recommend. Second, audit every request field that is not your system prompt (tools, tool order, reasoning effort, verbosity, schema, model ID) and make each one constant for the life of a conversation, moving any change into an appended message. Third, if your prefix sits near a provider's minimum length, test it with a real request and read the usage object, because the API will not warn you that nothing was cached.
