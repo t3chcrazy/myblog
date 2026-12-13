@@ -1,0 +1,135 @@
+---
+title: "React 19.3 ViewTransition: what stable doesn't animate"
+slug: react-19-3-view-transitions-fragment-refs-limits
+date: "2026-12-13"
+Category: Web
+dek: "React 19.3 made ViewTransition and Fragment Refs stable. Only Transitions trigger animation, Back skips it, and a duplicate name throws."
+tags: ["react", "nextjs", "css", "performance"]
+appliesTo: "React 19.3.1, Next.js 16.5; measured in Chromium 158"
+banner: "/banners/react-19-3-view-transitions-fragment-refs-limits.png"
+bannerAlt: "Engraving of a stage curtain pulled aside by a hand, with a blank painted backdrop hanging from ropes at the centre."
+---
+
+React 19.3, released on 2026-09-09, [marked `<ViewTransition>` and Fragment Refs stable](https://react.dev/blog/2026/09/09/react-19-3). "Stable" covers the component's API, not a guarantee that wrapping something in it will animate. Four rules decide whether it does: only updates inside a Transition trigger it, browser Back and Forward skip it, two mounted elements may not share a name, and reduced-motion handling is left to you. This post tests the first and third in Chromium 158 against React 19.3.1, quotes the docs for the rest, and ends with a short rule for deciding where a `<ViewTransition>` is worth adding.
+
+<Primer>
+
+**Assumes you know:** React state and Suspense, the Next.js App Router, and basic CSS animation.
+
+**Key terms**
+
+- **View Transition API:** a browser API that snapshots the page before and after a DOM update, then animates between the snapshots using CSS pseudo-elements such as `::view-transition-old(...)` and `::view-transition-new(...)`. React's component drives it.
+- **Transition (React):** an update wrapped in `startTransition`, or one started by `useTransition`, which React treats as non-urgent. Contrast with a plain `setState`, which is urgent.
+- **Shared element transition:** the same visual element appearing on two screens, animated as one object moving between them. In React it is expressed by giving two `<ViewTransition>` components the same `name`.
+- **Fragment Ref:** a `ref` passed to `<Fragment>` that exposes a `FragmentInstance`, an object for acting on the fragment's DOM children as a group.
+- **popstate:** the browser event fired when the user moves through session history, for example with the Back button.
+
+**The story so far:** `<ViewTransition>` was shared as an experimental API in April 2025. Next.js gated it behind `experimental.viewTransition` from 15.2.0 until the flag was removed in 16.3.0.
+
+**Read first:** MDN's [View Transition API overview](https://developer.mozilla.org/en-US/docs/Web/API/View_Transition_API).
+
+</Primer>
+
+## Only updates inside a Transition animate
+
+The reference page lists the rule among its caveats: "By default, `setState` updates immediately and does not activate `<ViewTransition>`, only updates wrapped in a [Transition](https://react.dev/reference/react/useTransition), [`<Suspense>`](https://react.dev/reference/react/Suspense), or `useDeferredValue` activate ViewTransition" ([`<ViewTransition>` reference, Caveats](https://react.dev/reference/react/ViewTransition)). The release post adds the reason: urgent updates "are meant to be urgent and reflected immediately in the UI."
+
+The difference is easy to measure. This component was bundled with esbuild and run in headless Chromium 158 with `document.startViewTransition` wrapped in a counter:
+
+```tsx
+import { useState, startTransition, ViewTransition } from "react";
+
+function App() {
+  const [shown, setShown] = useState(false);
+  // the harness calls setShown directly, then inside startTransition
+  return shown ? (
+    <ViewTransition>
+      <p>Hello</p>
+    </ViewTransition>
+  ) : null;
+}
+
+// urgent:      setShown(true)                          -> 0 startViewTransition calls
+// transition:  startTransition(() => setShown(true))   -> 1 startViewTransition call
+```
+
+An urgent `setShown(true)` mounted the element with no browser transition. The same update inside `startTransition` called `startViewTransition` once. In Next.js this is mostly invisible, because the [Next.js guide](https://nextjs.org/docs/app/guides/view-transitions) states that "navigations with `<Link>`, `router.push()`, and `router.replace()` are transitions". Client-side widgets are where the rule bites: a tab switch or a toggle driven by plain `setState` will not animate until you wrap it in `startTransition`.
+
+A related change shipped in the same release. React now renders Transitions independently, so a slow Transition no longer holds up unrelated ones ([19.3 changelog](https://react.dev/blog/2026/09/09/react-19-3#changelog), flag flipped on by default in [PR #37290](https://github.com/facebook/react/pull/37290)). That matters once several animated updates can be in flight, which they now can.
+
+## Back and Forward are skipped on purpose
+
+Browser Back and Forward are the most common surprise. The Next.js guide says these navigations, along with history swipe gestures, `router.back()` and `router.forward()`, "do not trigger view transition animations, including shared element morphs", because they arrive through `popstate`, for which "[React skips view transition animations](https://react.dev/reference/react/ViewTransition#building-view-transition-enabled-routers) to preserve scroll and form restoration" ([Next.js guide, Browser history navigation](https://nextjs.org/docs/app/guides/view-transitions#browser-history-navigation)). Matching `name` props don't change that. React's own reference gives the long-term fix: "You can fix this by upgrading your router to use the Navigation API."
+
+The practical consequence is asymmetric UX. A thumbnail that morphs into a hero image on click will cut instantly when the user presses Back. The documented workaround is an explicit back link, which starts a new navigation instead of traversing history. Direction is then expressed with transition types, which Next.js exposes as a `transitionTypes` prop on `<Link>` ([added in 16.2.0](https://nextjs.org/docs/app/api-reference/components/link#transitiontypes)):
+
+```tsx
+<Link href="/" transitionTypes={["nav-back"]}>← Gallery</Link>
+```
+
+The guide is explicit that types aren't inferred: "You decide which links are 'forward' and which are 'back' based on your app's navigation hierarchy."
+
+## One name per element, and a morph needs the destination in the same commit
+
+Shared element transitions depend on `name`, and the uniqueness rule is strict. The reference page says that having two `<ViewTransition>` components with the same name mounted at the same time "will cause the View Transition to error." In development React logs the problem. It reproduces with two elements: mount `<ViewTransition name="photo-1">`, then mount a second one with the same name inside a Transition.
+
+On React 19.3.1 and Chromium 158 the console showed React's duplicate-name error, the browser's "Unexpected duplicate view-transition-name: photo-1", and then an uncaught `InvalidStateError: Transition was aborted because of invalid state. Animation start failed`. The transition is aborted. The remedy in the docs is a namespaced, per-item name such as `photo-${id}`. A list that renders the same item twice, a featured card and a grid card for instance, will collide.
+
+Pairing has a second condition. The Next.js guide says the morph plays "when the destination content renders in the same commit as the navigation, which is the case with prefetched (cached) pages. If the destination suspends into a fallback first, no pair forms, and the content animates with its enter animation instead when it arrives." React's reference adds that if either half of a pair is outside the viewport, no pair forms, so a thumbnail scrolled off screen won't fly in from nowhere.
+
+One more trap sits in the props. According to the guide, adding `default="none"` to a named pair without also keeping an explicit `share` means "the pair silently stops morphing." The guide uses `default="none"` to stop a named element from cross-fading on "every unrelated transition", so the two props have to travel together.
+
+## Motion, input and browsers are still the app's job
+
+React doesn't handle accessibility for you. The reference states: "Many users may prefer not having animations on the page. React doesn't automatically disable animations for this case," and recommends the `prefers-reduced-motion` media query. The Next.js guide offers this baseline, which this blog's own stylesheet carries too:
+
+```css
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-old(*),
+  ::view-transition-new(*),
+  ::view-transition-group(*) {
+    animation-duration: 0s !important;
+    animation-delay: 0s !important;
+  }
+}
+```
+
+Input needs the same attention. While a transition runs, the `::view-transition` overlay "captures pointer events, so clicks during the animation are lost", and the fix is `::view-transition { pointer-events: none; }`. Even then, hit-testing "still skips named participants" for the transition's duration, so avoid naming elements that users click in quick succession.
+
+Two behaviours explain odd-looking animations. First, `<ViewTransition>` animates a snapshot, not the live tree: "not every individual Element inside of it animates its position", so continuity can be lost and "you might have to add more `<ViewTransition>` boundaries manually." Second, React waits "up to 500 ms for new fonts and visible images to load" before starting, so a slow image delays the animation rather than flashing in afterwards.
+
+On browsers, same-document view transitions have been [Baseline newly available since 14 October 2025](https://web.dev/blog/same-document-view-transitions-are-now-baseline-newly-available), with Firefox 144 adding support. React's integration uses newer features, and the Next.js guide notes that transition types and `view-transition-class` are "available in Chromium 125+ and recent Safari and Firefox versions" and that "some animations may behave differently in Safari." Without support, "your application works normally; the transitions do not animate."
+
+## Fragment Refs: group behaviour without a wrapper
+
+The second stable feature is smaller and has fewer surprises. A `ref` on `<Fragment>` yields a `FragmentInstance` whose methods act on the fragment's DOM children together. The [release notes](https://react.dev/blog/2026/09/09/react-19-3#fragment-refs) list `addEventListener`, `removeEventListener` and `dispatchEvent` for first-level children, `focus`, `focusLast` and `blur` across nested children depth-first, `observeUsing` and `unobserveUsing` for `IntersectionObserver` and `ResizeObserver`, and `getClientRects`, `getRootNode`, `compareDocumentPosition` and `scrollIntoView`.
+
+The case it solves is a component that renders siblings, or one that doesn't forward `ref`. Tested on React 19.3.1, a two-child fragment wrapped by this component worked with children that accept no `ref` prop:
+
+```tsx
+function InView({ onChange, children }) {
+  const ref = useRef(null);
+  useLayoutEffect(() => {
+    const visible = new Set();
+    const io = new IntersectionObserver((entries) => {
+      entries.forEach((e) =>
+        e.isIntersecting ? visible.add(e.target) : visible.delete(e.target));
+      onChange(visible.size);
+    });
+    const fragment = ref.current;
+    fragment.observeUsing(io);
+    return () => fragment.unobserveUsing(io);
+  }, [onChange]);
+  return <Fragment ref={ref}>{children}</Fragment>;
+}
+```
+
+It reported 2 visible children, a click on the second child reached a listener added with `addEventListener`, `getClientRects()` returned 2 rects, and `focusLast()` moved focus to the second article. The rendered DOM contained no wrapper element. The limits follow from the method list: it is a fixed set of DOM methods, not an element, so there is no `style`, `className` or `getBoundingClientRect`, and event listeners attach only to first-level children.
+
+## Where to add one, and where not to
+
+The trade-off is cost against continuity. Each boundary is another snapshot to reason about, the Back button gets nothing, and an unreviewed `name` can abort a transition at runtime. Three rules cover most cases:
+
+1. **Animate navigations and Suspense reveals, not every state change.** Navigations already run as Transitions in Next.js. For client state, wrap only the updates where continuity helps the reader.
+2. **Derive names from IDs, and audit lists.** Search the codebase for every `name=` on a `<ViewTransition>` and confirm that no two can be mounted together, including a featured and a grid rendering of the same item.
+3. **Ship the reduced-motion block and `pointer-events: none` with the first boundary,** and test Back, Forward and a cold load before deciding the animation is finished.
