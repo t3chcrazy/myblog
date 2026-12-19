@@ -1,0 +1,126 @@
+---
+title: "Vercel's Runtime Cache bills 8 KB units, and writes cost 10× reads"
+slug: vercel-runtime-cache-billing-data-cache-migration
+date: "2026-12-19"
+Category: Web
+dek: "Next.js fetch caching and unstable_cache are billed now. Entry size, TTL and repeated reads set the cost, and the dashboards count operations, not billed units."
+tags: ["nextjs", "caching", "serverless", "performance"]
+appliesTo: "Vercel docs as of 2026-12-16; Next.js 16.4.6 and 16.5.3; @vercel/functions 4.0.5"
+related: ["nextjs-cache-components-storage-migration"]
+banner: "/banners/vercel-runtime-cache-billing-data-cache-migration.png"
+bannerAlt: "Engraving of a clerk in an apron studying a brass balance scale whose pan holds two small parcels, with a tall bank of archive drawers behind him."
+---
+
+Vercel is moving Next.js `fetch` caching and `unstable_cache` from Data Cache, which was unbilled, to Runtime Cache, which is not. Your code does not change, so the invoice is the only place the migration shows up, and the invoice is a function of three things the docs describe separately: entry size rounded up to 8 KB per operation, a write priced at ten times a read, and how many times one render reads the same entry. On Next.js 16.4.6 and 16.5.3, a page that called one `unstable_cache` helper from five components made five cache reads, and five writes when the cache was cold. Wrapping the helper in React's `cache()` made it one of each.
+
+<Primer>
+
+**Assumes you know:** the Next.js App Router, the `fetch` cache options (`next.revalidate`, `next.tags`), and `unstable_cache`.
+
+**Key terms**
+
+- **Data Cache:** Vercel's storage behind Next.js `fetch` caching and `unstable_cache`. Until a team migrates, it is not billed.
+- **Runtime Cache:** Vercel's regional key-value cache, already behind `getCache` from `@vercel/functions` and `'use cache: remote'`. It is billed.
+- **Read unit / write unit:** the billing unit, 8 KB of data read from or written to the cache. Each operation rounds up to whole units.
+- **Cache handler:** the interface through which Next.js talks to whatever stores its cache. A platform supplies its own; you can supply one too.
+- **TTL:** how long an entry stays fresh. In Next.js, the `revalidate` value, in seconds.
+
+**The story so far:** `fetch` and `unstable_cache` entries lived in a Data Cache shared across a Hobby or Pro team's projects, with no per-operation charge. `getCache` and `'use cache: remote'` already billed against Runtime Cache.
+
+**Read first:** [Next.js Cache Components: the migration changes where cache lives](/nextjs-cache-components-storage-migration), and Vercel's [Runtime Cache docs](https://vercel.com/docs/runtime-cache).
+
+</Primer>
+
+## Same APIs, new meter
+
+Vercel's [changelog of 30 October 2026](https://vercel.com/changelog/data-cache-is-moving-to-runtime-cache) says Next.js `fetch` caching and `unstable_cache` "will switch over on every version without code changes". Teams created on or after that date start on Runtime Cache. Hobby teams already on Data Cache were scheduled to migrate on 10 December 2026. Pro teams will be told their migration and billing dates (the [Data Cache page](https://vercel.com/docs/runtime-cache/data-cache#data-cache-is-unifying-with-runtime-cache) says by email and in-product notification), and Enterprise teams will be contacted by their account team.
+
+After the switch, Data Cache reads and writes "that were previously unbilled are charged at Runtime Cache pricing". The [regional pricing page](https://vercel.com/docs/pricing/regional-pricing) lists $0.40 to $0.64 per million read units and $4.00 to $6.40 per million write units, depending on region. Hobby teams get 1 million read units and 200,000 write units a month across all projects, and per the [pricing docs](https://vercel.com/docs/pricing#runtime-cache) the cache then pauses for the rest of the billing period rather than charging. Pro usage draws on the $20 monthly credit, which the [Pro plan docs](https://vercel.com/docs/plans/pro-plan#monthly-credit) say applies across all infrastructure resources, so cache usage competes with compute and bandwidth for the same credit.
+
+Two operational details matter before the first bill. Vercel's [Data Cache page](https://vercel.com/docs/runtime-cache/data-cache#data-cache-is-unifying-with-runtime-cache) says that on migration it "repopulates existing `fetch`, `unstable_cache`, and `use cache: remote` entries from live traffic, so expect some additional cache misses and backend requests at first". And the changelog says that disabling `fetch` and `unstable_cache` caching in CDN settings "sends more requests to your data sources but doesn't stop your migration", so turning caching off is not an exit.
+
+The upside is storage: on Pro, each project and environment gets its own allocation, 8x the old team-wide pool (10x for Enterprise projects). That should mean fewer evictions. It does not mean a smaller bill.
+
+## The meter: every operation rounds up to 8 KB
+
+The [Runtime Cache pricing section](https://vercel.com/docs/runtime-cache#pricing) defines the unit: "One read unit equals 8 KB of data read from the runtime cache", and the same for writes. Vercel's [optimization guide](https://vercel.com/kb/guide/optimize-runtime-cache-reads-on-vercel#understand-runtime-cache-usage) adds that units are "rounded up for each operation": a 1 KB entry costs one read unit and a 100 KB entry costs 13. The cost per entry is therefore a staircase, not a slope. The table prices one million reads of a single entry at the cheapest regional rate; the dearest region is 1.6x that.
+
+| Entry size | Units per operation | Per 1M reads | Per 1M writes |
+| --- | --- | --- | --- |
+| up to 8 KB | 1 | $0.40 | $4.00 |
+| 8 to 16 KB | 2 | $0.80 | $8.00 |
+| 64 KB | 8 | $3.20 | $32.00 |
+| 512 KB | 64 | $25.60 | $256.00 |
+| 2 MB (the item limit) | 256 | $102.40 | $1,024.00 |
+
+The arithmetic comes from a small script that applies the documented rule (it reproduces the guide's 1 KB, 100 KB and 500 KB examples). The docs do not say whether "KB" means 1,000 or 1,024 bytes, so aim well below a boundary rather than at it. The practical lesson is in the guide's own example: reading a 500 KB entry to use 2 KB of it still costs 63 units.
+
+The second lesson is about visibility. The agent prompt on the [Data Cache page](https://vercel.com/docs/runtime-cache/data-cache#optimize-your-data-cache-usage) spells it out: "Billing and the Usage page count 8 KB units", while "Observability counts operations. Each read or write counts once, whatever its size." A flat operation count can sit beside a bill that doubled because a payload crossed 8 KB. If you watch only the Observability chart, entry growth is invisible.
+
+![Two lanes showing five components calling the same cached helper. Called directly it costs five reads of a two-unit entry, ten read units. Wrapped in React's cache() it costs one read, two units. Below, a TTL expiry triggers one write of the whole entry, priced at ten times a read.](/diagrams/vercel-runtime-cache-billing-units-1.svg)
+
+## A TTL is a rewrite schedule, and rewrites cost ten times a read
+
+A write unit is priced at exactly ten read units at both ends of the regional range ($4.00 against $0.40, $6.40 against $0.64). When an entry's TTL lapses, the next request refetches from the origin and writes the whole entry again, whether one field changed or none did. Vercel's guide says so for invalidated entries: "Rewriting 500 KB uses 63 write units even if only one item changed."
+
+Combine the two rules and an entry is read-dominated only if it is read more than ten times per rewrite. Below that, the writes cost more than the reads they enable. This is my model, built from the published prices, not a measurement: it assumes one rewrite per TTL window, which is an upper bound, and one entry read per render.
+
+Take 2,000 catalog entries of 12 KB (two units each) and 5 million renders a month, at the cheapest rates:
+
+| Change | Reads per rewrite | Read cost | Write cost | Total |
+| --- | --- | --- | --- | --- |
+| `revalidate: 3600` | 3.5 | $4.00 | $11.52 | $15.52 |
+| `revalidate: 21600` | 20.8 | $4.00 | $1.92 | $5.92 |
+| `revalidate: 86400` | 83.3 | $4.00 | $0.48 | $4.48 |
+| 1-hour TTL, payload trimmed to 7 KB | 3.5 | $2.00 | $5.76 | $7.76 |
+
+In this model, moving from a one-hour to a 24-hour TTL cuts the bill by 71%, and trimming 5 KB from each payload at the one-hour TTL halves it. Whether a longer TTL is acceptable is a product decision; on-demand invalidation with `revalidateTag` lets you keep the TTL long and refresh only when data changes.
+
+Deploys can also trigger rewrites. In `use cache: remote` on Next.js before 16.5, or in webpack builds, the key includes the build or deployment ID, so every deploy writes a fresh set of entries. Vercel's current [docs](https://vercel.com/docs/runtime-cache#reusing-use-cache:-remote-entries-across-deployments) say that from 16.5 with Turbopack the key derives from the cached function's code, its imports, the Next.js version and the environment variables it reads, so entries survive a deploy while those are unchanged. That updates what an [earlier post here](/nextjs-cache-components-storage-migration) quoted from the August docs. `fetch` with `force-cache` and `unstable_cache` entries stay readable across deploys either way.
+
+## One render can read the same entry five times
+
+Next.js documents that identical `fetch` calls are [memoized during a render](https://nextjs.org/docs/app/api-reference/functions/fetch#memoization), so "Next.js executes it only once". Vercel's agent prompt repeats that, and adds that `unstable_cache` is not deduplicated. I wanted to know what reaches the cache layer, so I plugged a logging [`cacheHandler`](https://nextjs.org/docs/app/api-reference/config/next-config-js/incrementalCacheHandlerPath) into `next start` and rendered one page that calls the same cached helper from five components.
+
+```js
+// handler.cjs: counts what Next.js asks its cache for
+const fs = require('fs'); const store = new Map();
+const log = (op, k) => fs.appendFileSync('/tmp/ops.log', `${op} ${k}\n`);
+module.exports = class Handler {
+  async get(key) { log('get', key); return store.get(key) ?? null }
+  async set(key, data) { log('set', key); store.set(key, { value: data, lastModified: Date.now() }) }
+  async revalidateTag() {}
+  resetRequestCache() {}
+}
+```
+
+| Five calls in one render | Handler `get`s | Handler `set`s, cold |
+| --- | --- | --- |
+| `unstable_cache` helper | 5 | 5 |
+| Same helper wrapped in React `cache()` | 1 | 1 |
+| `fetch` with `force-cache` | 5 | 1 |
+
+The result was identical on 16.4.6 and 16.5.3 (`cacheMaxMemorySize: 0`, a local upstream). `fetch` memoization collapsed the network request and the write, but not the five lookups. Five concurrent cold misses on `unstable_cache` each wrote the entry, and writes are the expensive unit. The fix is the one in Vercel's guide, using [React's `cache()`](https://react.dev/reference/react/cache), which memoizes per server request:
+
+```tsx
+import { cache } from 'react'
+import { unstable_cache } from 'next/cache'
+import { loadCatalog } from './data' // your data access
+
+const cached = unstable_cache(loadCatalog, ['catalog'], { revalidate: 3600, tags: ['catalog'] })
+export const getCatalog = cache(cached) // one handler read per render, however many callers
+```
+
+The limit of this evidence: a custom handler shows what Next.js asks of a cache, not how Vercel's own handler meters it. Vercel does not document whether its handler memoizes per request, so treat five lookups as the cost to design against, and confirm with your own Runtime Cache reads per invocation.
+
+## What the docs leave open
+
+- **Stale reads after invalidation.** Vercel's [architecture post](https://vercel.com/blog/simplifying-runtime-caching-on-vercel) says circuit breakers let reads skip a slow tag store, and during that fallback "a read can briefly treat recently invalidated data as fresh". Code that assumes `revalidateTag` is instantly visible should tolerate that window.
+- **`getCache` has no stale tier.** In `@vercel/functions` 4.0.5, [`get` returns `null`](https://unpkg.com/@vercel/functions@4.0.5/cache/build-client.js) unless the entry's state is fresh, and the client times out after 500 ms by default. A slow or expired read becomes a miss, and the caller recomputes and writes.
+- **Dependency bumps can cost writes.** The [3.13.0 changelog](https://unpkg.com/@vercel/functions@4.0.5/CHANGELOG.md) moved default key hashing to SHA-256, so "entries written by earlier versions miss once after upgrading and are repopulated".
+- **No local preview of the bill.** Outside Vercel, `getCache` falls back to an in-memory cache and warns, so units only show up in Observability after deploy.
+- **Pro dates are not public.** The migration and billing date arrives by notification, so the optimization window is whatever remains between that notice and the date.
+
+## Before your migration date
+
+Pull reads, writes and entry sizes per project from Observability, convert to units with the 8 KB rule, and look for the three levers in order. First, entries slightly over 8 KB: trimming unused fields below the line halves their cost. Second, TTLs where reads per rewrite fall below ten: lengthen them or switch to `revalidateTag`. Third, helpers called more than once per render: wrap them in `cache()`. Then compare the projected total to the $20 credit you share with everything else. Keep caching on: Vercel's own guidance is to cut avoidable operations, and turning caching off only moves the load to your data sources.
