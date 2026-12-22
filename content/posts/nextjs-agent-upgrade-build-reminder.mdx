@@ -1,0 +1,148 @@
+---
+title: "Next.js agent upgrades: why next build fails every other run"
+slug: nextjs-agent-upgrade-build-reminder
+date: "2026-12-22"
+Category: Web
+dek: "Next.js 16.4's default upgrade reminder makes next build exit 1 under a coding agent on alternate runs, says nothing in plain CI, and can cross minors."
+tags: ["nextjs", "agents", "ci", "tooling"]
+appliesTo: "Next.js 16.4.0 to 16.5.3, upgrade CLI 16.6.0-canary.28, next-upgrade-action 9214f49"
+related: ["nextjs-cache-components-storage-migration"]
+banner: "/banners/nextjs-agent-upgrade-build-reminder.png"
+bannerAlt: "Engraving of a figure in a hat standing before a closed wooden gate on a country road, with a horse and a carriage stopped at it."
+---
+
+Next.js 16.4 added `next upgrade --agent`, and 16.5 followed on 2 December with a scheduled version for GitHub Actions. The part that reaches every app on 16.4 or later is the reminder, which is on by default. When a published advisory covers the installed version, `next build` exits 1 under a coding agent. A pull request from the Next.js team says the stop happens [once, after which the next run continues](https://github.com/vercel/next.js/pull/100840). Measured on 16.4.4, it returns after every successful run and never clears if the build starts from a clean directory. The same build in ordinary CI prints no warning. This post covers when the reminder fires, which version the upgrade picks, and how much of the result anyone has checked.
+
+<Primer>
+
+**Assumes you know:** how to run `next build`, what a CI job is, and what a coding agent such as Claude Code or Codex does.
+
+**Key terms**
+
+- **Advisory:** a published record of a vulnerability and the version range it affects. npm serves them from a registry endpoint that `npm audit` and Next.js both query.
+- **Upgrade policy:** the rule that picks a target version: `security`, `latest` or `experimental-future`.
+- **Codemod:** a script that rewrites source code for a breaking API change.
+- **Skill:** a folder of instructions a coding agent loads for one kind of task.
+- **TTY:** an interactive terminal. CI jobs and most agent shells don't have one.
+
+**The story so far:** before 16.4, `next upgrade` ran an interactive codemod workflow and only when someone typed it. Neither `next dev` nor `next build` checked for advisories against the installed version.
+
+**Read first:** the official guide to [upgrading with a coding agent](https://nextjs.org/docs/app/guides/upgrading/agent-upgrade).
+
+</Primer>
+
+## Under an agent, the reminder is a failed build
+
+The [`agentUpgrade` reference](https://nextjs.org/docs/app/api-reference/config/next-config-js/agentUpgrade#reminder-behavior) documents the stop: when a coding agent runs `next dev` or `next build`, "the first eligible reminder stops the command", and retrying promptly continues. It doesn't say what happens on the run after that.
+
+I built a two-file app on Next.js 16.4.4, which has seven moderate advisories against it, with `CLAUDECODE=1` set and no `next.config`. These are the exit codes:
+
+| Setup (Next.js 16.4.4 unless noted) | Exit codes, consecutive runs |
+| --- | --- |
+| Agent, default config | 1, 0, 1, 0, 1, 0 |
+| Agent, `.next` deleted before each run | 1, 1, 1, 1 |
+| Agent, second run with an expired receipt (backdated) | 1, 1 |
+| Agent and `CI=1` | 1 |
+| No agent, no TTY | 0, 0 |
+| No agent, `CI=1` | 0 |
+| Agent, `agentUpgrade: false` | 0 |
+| Agent, advisory lookup blocked | 0 |
+| Agent, 16.4.6, `agentUpgrade: 'latest'` | 1, 0, 1 |
+| Agent, 16.5.3, `agentUpgrade: 'experimental-future'` | 1, 0, 1, 0 |
+
+The alternation comes from how the retry is recorded. A stopped command writes a small receipt under `.next/cache/next-agentic-upgrade-retries`. The next run [claims the receipt, deletes it, and proceeds](https://github.com/vercel/next.js/blob/v16.5.3/packages/next/src/lib/upgrade/nudge.ts#L68-L130) if it is [under five minutes old](https://github.com/vercel/next.js/blob/v16.5.3/packages/next/src/lib/upgrade/nudge.ts#L40). With the receipt spent, the run after that starts over. A script that runs `rm -rf .next && next build` destroys its own receipt each time, so no number of retries gets through.
+
+![Flow diagram of next build on a version with a published advisory: with no agent and no terminal it exits 0 without a warning, with a person at a terminal it shows a menu, and with an agent it exits 1 and writes a receipt unless a receipt under five minutes old exists, in which case it deletes the receipt and exits 0, so the following run fails again.](/diagrams/nextjs-agent-upgrade-build-reminder-1.svg)
+
+The failure is easy to misread. In my runs, the error appeared after compilation, static generation and the route table, and `.next/BUILD_ID` was already on disk. An agent sees a build that worked and then failed with `SecurityFatalError`:
+
+```txt
+Error [SecurityFatalError]: Your version of Next.js is affected by a known security vulnerability.
+
+**We strongly recommend you upgrade Next.js.**
+
+This command stopped to show the upgrade recommendation. Retry the same command to continue the original task.
+```
+
+Users have reported the same pattern. One project's issue says ["every other local build and E2E global setup fails during agent work"](https://github.com/alfredo1996/neoboard/issues/2511). Another project's automated run was [blocked at its verification gate](https://github.com/daretodave/thock/issues/1084) until the dependency was bumped.
+
+## Ordinary CI never hears about the advisory
+
+In `next build`, the reminder has two audiences: a person at an interactive terminal, who gets a menu, and an agent, which gets the error. A build with neither [returns before any check](https://github.com/vercel/next.js/blob/v16.5.3/packages/next/src/lib/upgrade/nudge.ts#L580-L583). On 16.4.4, the plain and `CI=1` builds passed, and the word "vulnerability" appeared nowhere in their logs.
+
+A green pipeline therefore says nothing about whether the installed Next.js is affected. The check also fails open: with the registry unreachable, the agent build logged a warning and exited 0.
+
+Agent detection reads environment variables, including `CLAUDECODE`, `CURSOR_AGENT`, `GEMINI_CLI` and any non-empty `AI_AGENT`. An agent running inside CI is still stopped, and that is deliberate: the pull request that turned reminders on lists ["preserve CI agent reminders"](https://github.com/vercel/next.js/pull/99311) among its changes.
+
+For a check that behaves the same for every caller, `npm audit` queries the same advisory data, and its [exit code follows a severity threshold](https://docs.npmjs.com/cli/v11/commands/npm-audit#audit-level):
+
+```bash
+npm audit --omit=dev --audit-level=moderate
+```
+
+It exited 1 on both runs against 16.4.4 and 0 against 16.5.3. It covers every production dependency, so expect findings unrelated to Next.js.
+
+## A security upgrade can move five minors
+
+The word "security" suggests the nearest patched release. The policy does something else. The guide describes it as "the latest safe release in the earliest eligible major", and the code [considers only the newest stable release of each major](https://github.com/vercel/next.js/blob/v16.5.3/packages/next/src/lib/upgrade/prepare-upgrade.ts#L448-L467). I ran the canary CLI against real installs on 22 December:
+
+| Installed | Policy | Target chosen |
+| --- | --- | --- |
+| 16.4.4 | `security` | 16.5.3 |
+| 16.0.0 | `security` | 16.5.3 |
+| 15.5.15 | `security` | 15.5.31 |
+| 14.2.35 | `security` | 15.5.31 |
+| 14.2.35 | `latest` | 16.5.3 |
+
+For 16.4.4, the npm registry listed no advisories against 16.4.5 or 16.4.6, so a patch bump would have cleared the finding. The CLI chose 16.5.3, which brings that minor's changes along, such as [Turbopack's cache garbage collector being on by default](https://nextjs.org/blog/next-16-5#automatic-disk-cache-cleanup).
+
+The size of the jump doesn't change the instructions. Crossing a major gives the agent a codemod command and a migration guide per major. Anything within a major gets a short checklist that says ["Do not run a codemod or follow a major-version migration guide"](https://github.com/vercel/next.js/blob/v16.5.3/packages/next/src/lib/upgrade/same-major.md), and 16.0.0 to 16.5.3 is treated the same as a one-patch bump.
+
+Two other policy details are easy to miss:
+
+- **`latest` skips patches in its reminders.** An app on 16.5.2 with `agentUpgrade: 'latest'` built without a reminder while 16.5.3 was out. The source [leaves patches to an explicit upgrade](https://github.com/vercel/next.js/blob/v16.5.3/packages/next/src/lib/upgrade/prepare-upgrade.ts#L361-L369).
+- **An upgrade turns reminders back on.** With `agentUpgrade: false` set, a bare `next upgrade --agent` fell back to `security` and told the agent to set the option to `"security"`. Check the config diff if you had opted out.
+
+Skills enter only under `experimental-future`, which downloads the Cache Components adoption Skill from the target version's Git tag when the command runs. That is a migration in its own right, because it [changes where cached data lives](/nextjs-cache-components-storage-migration), and it doesn't belong in the same pull request as a security fix.
+
+## The agent grades its own upgrade
+
+The CLI's work ends at the handoff. It resolves a target, copies guides to a temporary directory and hands the agent a prompt. Verification is a Markdown checklist, and the agent decides when it is complete.
+
+`next upgrade --ci` adds checks around that. Its [reusable workflow](https://github.com/vercel/next-upgrade-action/blob/9214f49b2ad3206514757e33d71a3ff4881b4a2f/.github/workflows/next-upgrade.yml) runs the agent as a separate system user, keeps the publishing token out of the agent's job, and opens the pull request from another job. The scripts then confirm that `package.json` and the lockfile name the target version, and they reject changes to `.github`, submodules, symlinks and file modes.
+
+Whether the app still works rests on a [`verified` boolean the agent returns](https://github.com/vercel/next-upgrade-action/blob/9214f49b2ad3206514757e33d71a3ff4881b4a2f/scripts/run-agent.mjs#L81-L89). No later job installs or builds the result. The generated pull request is candid about this: the agent ["reported that the app's installation and checks passed"](https://github.com/vercel/next-upgrade-action/blob/9214f49b2ad3206514757e33d71a3ff4881b4a2f/scripts/pull-request.mjs#L179), and reviewers should run their own.
+
+Vercel's evals show why that matters. On its [new full-app suite](https://nextjs.org/blog/how-nextjs-makes-your-apps-safer-faster-and-better-with-every-release#results-from-the-new-suite), frontier models passed 8% to 42% of tasks on the first attempt, and Vercel reports that nearly all "generated apps build cleanly, then fail in the browser". The suite mixes feature work, repairs and upgrades, so those figures aren't an upgrade success rate. They do show that a passing build is weak evidence.
+
+## Limits of the scheduled workflow
+
+The feature is marked experimental and "not recommended for production", and a [user complaint about enabling it by default](https://github.com/vercel/next.js/issues/103260) is open. The scheduled version has further constraints:
+
+- **Repository shape.** [Workspaces, Yarn 2 and later, and Bun aren't supported](https://nextjs.org/docs/app/guides/upgrading/agent-upgrade#run-scheduled-upgrades-on-github).
+- **A stale pull request blocks the next one.** Each run stops if an earlier upgrade pull request is still open, so an ignored one also holds back later security targets.
+- **Credential choice matters.** With an API key, the scripts put the real key behind a local proxy and [give the agent a throwaway token](https://github.com/vercel/next-upgrade-action/blob/9214f49b2ad3206514757e33d71a3ff4881b4a2f/scripts/run-agent.mjs#L526-L534). With a Claude subscription, the real token is in the agent's own environment, protected by a sandbox and environment scrubbing. In June, Microsoft described how a prompt injection could make Claude Code's GitHub Action [read a workflow secret from `/proc/self/environ`](https://www.microsoft.com/en-us/security/blog/2026/06/05/securing-ci-cd-in-agentic-world-claude-code-github-action-case/), since fixed. The API key route leaves less to steal.
+
+The publishing token is a personal access token, which has one useful effect: pull requests opened with it [trigger your other workflows](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow#triggering-a-workflow-from-a-workflow), which the default `GITHUB_TOKEN` would not. Required checks can therefore do the verification the workflow skips.
+
+## What to change this week
+
+1. **Check the installed version.** On 16.4.0 to 16.4.4, an agent's build will hit the stop. The last 16.4 patch, `next@16.4.6`, clears it without a minor bump: two clean agent builds on that version exited 0 with the default config.
+2. **Put the advisory check in CI**, with `npm audit` or Dependabot, so it no longer depends on who runs the build.
+3. **Then decide on the reminder.** Leave it on if agents work in long-lived checkouts and someone reads their reports. Turn it off if agents build in clean or throwaway directories, where a retry can't succeed:
+
+```ts
+import type { NextConfig } from 'next'
+
+const nextConfig: NextConfig = {
+  experimental: {
+    agentUpgrade: false,
+  },
+}
+
+export default nextConfig
+```
+
+4. **Before merging an agent's upgrade**, compare the target with the nearest patched release, and require a build plus browser tests that the agent didn't run itself.
+
+Don't do the third step without the second. With reminders off and no audit in CI, `next build` won't mention the next advisory to anyone.
