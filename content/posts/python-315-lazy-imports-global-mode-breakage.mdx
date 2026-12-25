@@ -1,0 +1,166 @@
+---
+title: "Python 3.15 lazy imports: --help passes, the first client crashes"
+slug: "python-315-lazy-imports-global-mode-breakage"
+date: "2026-12-25"
+Category: Backend
+dek: "Global lazy mode cut a test CLI's --help time by 4x, then crashed it on the first httpx client. Explicit lazy kept it working, with its own traps."
+tags: ["python", "performance", "reliability", "tooling"]
+appliesTo: "CPython 3.15.3; httpx 0.29.0, httpcore 1.0.9"
+banner: "/banners/python-315-lazy-imports-global-mode-breakage.png"
+bannerAlt: "Engraving of a man between theatre curtains hauling on a rope that carries a still-rolled backdrop."
+---
+
+Python 3.15's lazy imports come in two strengths, and they deserve different levels of trust. The `lazy` keyword defers the imports you mark. The global `-X lazy_imports=all` switch defers almost every module-level import, including those inside third-party code that was never written for it. On a small CLI built for this post, the global switch cut `--help` from about 150 ms to 38 ms, passed that smoke test, and then crashed on the first `httpx.Client()`. Some other breakage raises no exception at all.
+
+<Primer>
+
+**Assumes you know:** how Python's `import` statement and `sys.modules` work, and what a decorator does.
+
+**Key terms**
+
+- **Lazy import:** an import that binds a placeholder (a proxy) to the name and loads the module when the name is first read. The language calls that loading step resolution, or reification.
+- **Global mode:** `-X lazy_imports=all`, or `PYTHON_LAZY_IMPORTS=all`, which treats eligible imports as lazy without source changes.
+- **Import side effect:** anything a module does when executed besides defining names, such as adding itself to a registry.
+- **Lazy imports filter:** a callback set with `sys.set_lazy_imports_filter()` that can force a given import back to eager.
+
+**The story so far:** an import at the top of a file ran immediately, so tools that wanted a fast start moved imports inside functions. CPython 3.15.0, [released in October 2026](https://blog.python.org/2026/10/python-3150-final-is-here/), added a built-in alternative through [PEP 810](https://peps.python.org/pep-0810/).
+
+**Read first:** the language reference on [lazy imports](https://docs.python.org/3.15/reference/simple_stmts.html#lazy).
+
+</Primer>
+
+## The startup gain is real where code goes unused
+
+The test program is an `argparse` CLI that imports `httpx`, `pydantic` and `rich` at the top, but touches them only under `--fetch`. The explicit variant adds `lazy` to its own four import lines and changes nothing else. Each figure below is the range of two medians, each from 30 runs on CPython 3.15.3 on a 2.3 GHz Xeon virtual machine.
+
+| Mode | `--help` | `--fetch` |
+| --- | --- | --- |
+| Eager (default) | 144–154 ms | 212–222 ms |
+| `lazy` on the CLI's own imports | 38 ms | 212–250 ms |
+| `-X lazy_imports=all` | 37–39 ms | crashes |
+
+With `--help`, the eager run had 269 modules loaded at exit and the global run had 81. PEP 810 [puts typical CLI savings at 50–70%](https://peps.python.org/pep-0810/#motivation), and this contrived case lands a little above that range because `--help` needs none of the three libraries. On `--fetch`, which uses all of them, deferral moves the cost later and the timings show no dependable gain.
+
+![Under global lazy mode, the help command exits before httpcore is loaded, so the failure appears only when the first HTTP client resolves it.](/diagrams/python-315-lazy-imports-global-mode-breakage-1.svg)
+
+## Global mode breaks libraries that inspect their own namespace
+
+The crash reproduces in two lines with `httpx` 0.29.0 and `httpcore` 1.0.9:
+
+```bash
+python -X lazy_imports=all -c "import httpx; httpx.Client()"
+# AttributeError: 'lazy_import' object has no attribute '__module__'
+#   and no __dict__ for setting new attributes.
+```
+
+`httpcore/__init__.py` ends by [walking its own `locals()` and rewriting `__module__`](https://github.com/encode/httpcore/blob/10a658221deb38a4c5b16db55ab554b0bf731707/httpcore/__init__.py#L137-L141) on each exported object. At module level that dictionary is the module's globals, and the reference says [direct access to globals returns the proxy without resolving it](https://docs.python.org/3.15/reference/simple_stmts.html#resolution-and-side-effects). The loop therefore tries to set an attribute on a placeholder. `httpx` imports `httpcore` inside the transport's constructor, which is why the error waits until a client exists.
+
+`httpx2`, Pydantic's continuation of the project, had the same loop. Its [issue on the failure](https://github.com/pydantic/httpx2/issues/1380) was closed on 2 December 2026, and `httpx2` 2.18.2 built a client under global mode in this test. `httpx` 0.29.0, published in late November, still fails.
+
+A filter is the supported escape hatch. This launcher keeps `httpcore`'s own imports eager and defers the rest:
+
+```python
+import runpy
+import sys
+
+def keep_lazy(importer: str | None, name: str, fromlist: tuple[str, ...] | None) -> bool:
+    # httpcore walks its own locals() and mutates what it finds.
+    return importer != "httpcore"
+
+sys.set_lazy_imports_filter(keep_lazy)
+sys.set_lazy_imports("all")
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+```
+
+Run as `python run_filtered.py cli.py --fetch`, the test CLI works again. The cost is that someone now owns an exclusion list, and it covers only the failures already found. The docs call the filter [an advanced feature](https://docs.python.org/3.15/library/sys.html#sys.set_lazy_imports_filter) for applications, and PEP 810 discourages library authors from changing the global mode.
+
+## Lost side effects raise nothing
+
+A decorator registry is the clearest case. The module `app.plugins.csv_export` registers a handler when executed, and the entry point imports it for that reason alone:
+
+```python
+from app import registry
+import app.plugins.csv_export  # imported for its side effect
+
+print(sorted(registry.HANDLERS))
+# default mode:          ['csv']
+# -X lazy_imports=all:   []
+```
+
+Nothing reads the imported name, so the module never runs. PEP 810 names [the registry pattern as the most common reliance](https://peps.python.org/pep-0810/#how-to-teach-this) on import-time side effects, and Meta reported that deferring every import in its Cinder runtime (a forerunner of this feature) [often left classes, functions and operations unregistered](https://engineering.fb.com/2024/01/18/developer-tools/lazy-imports-cinder-machine-learning-meta/) in libraries such as PyTorch and NumPy. Replacing the line with `importlib.import_module("app.plugins.csv_export")` fixes it, because [direct calls to `import_module()` are eager](https://docs.python.org/3.15/reference/simple_stmts.html#resolution-and-side-effects) in every mode.
+
+A second silent case is the optional dependency guarded by `contextlib.suppress`:
+
+```python
+from contextlib import suppress
+
+json_impl = "stdlib"
+with suppress(ImportError):
+    import orjson_not_installed as fastjson
+    json_impl = "fast"
+
+print(json_impl)  # "stdlib" by default, "fast" under -X lazy_imports=all
+```
+
+The import binds a proxy and cannot fail there, so the success branch runs for a module that does not exist. The reference lists functions, classes and `try` blocks as [places that stay eager](https://docs.python.org/3.15/reference/simple_stmts.html#runtime-controls), and `with` is not among them. This was a decision: PEP 810 [considered forcing `with` blocks to stay eager and rejected it](https://peps.python.org/pep-0810/#forcing-eager-imports-in-with-blocks-under-the-global-flag), leaving cases like this one to linters. The `try`/`except ImportError` spelling of the same guard behaves correctly.
+
+## The explicit keyword moves failures to first use
+
+Marking your own imports avoids the library problem, since unmarked third-party code runs as before. It still changes when errors surface. A misspelled `lazy import reprots` lets the program start and serve until something reads the name. The [exception then raised](https://docs.python.org/3.15/reference/simple_stmts.html#lazy) is a `ModuleNotFoundError` at the point of use, chained to an `ImportError` that points back at the `lazy` line. A type checker or one test per deferred path has to do the job that process startup used to do.
+
+Packages that still support older interpreters cannot write the keyword, which does not parse there. They can list fully qualified module names in [`__lazy_modules__`](https://docs.python.org/3.15/reference/simple_stmts.html#compatibility-via-lazy-modules) instead: 3.15 treats a matching module-level `import` as lazy, and a 3.13 interpreter ran the same file eagerly in this test. The semantics, and the failure modes below, carry over.
+
+Deferral also changes what a name can end up bound to. Take a package whose `__init__.py` reads `lazy from shadow.thing import thing`, exporting an object with the same name as its submodule:
+
+```python
+import shadow
+import shadow.thing
+print(shadow.thing)
+# eager:  the object
+# lazy:   <module 'shadow.thing' from ...>
+```
+
+The outside import loads the submodule first and writes it over the unresolved proxy. This [open CPython issue](https://github.com/python/cpython/issues/161265) reproduced on 3.15.3, and its reporter hit it in `cryptography`, where a package attribute called `backend` turned into a module.
+
+Cycles can surprise too. A dataclass field annotated `InitVar[A]`, where `A` arrives by lazy import inside an import cycle, [loses its `InitVar` status](https://github.com/python/cpython/issues/160665) and `__post_init__` fails for a missing argument. That also reproduced on 3.15.3.
+
+## Where not to defer, and where the docs overpromise
+
+Long-running servers have the weakest case. A process that will touch every dependency anyway pays the same import cost later, possibly inside a user's request, and a broken dependency no longer stops the deploy. PEP 810 aims its startup figures at [short-lived command-line tools](https://peps.python.org/pep-0810/#motivation); it also reports 30–40% memory savings in some workloads, which is a reason a server might still want explicit `lazy` on a heavy, rarely used path.
+
+One documented guarantee does not hold on 3.15.3. The reference says imports in `try`/`except`/`finally` blocks remain eager under global mode, but an import in a `finally` clause, or in the `else` of a `try` with no `finally`, comes out as a proxy. A [CPython issue](https://github.com/python/cpython/issues/162573) reports it for `__lazy_modules__`; global mode did the same in this test. The fix was still an open pull request when this was written.
+
+## Adopt the keyword first, and audit before going global
+
+Start by adding `lazy` to the heavy imports in your own entry points, then time the commands users run. Turn on global mode only for an application whose full test suite passes under `PYTHON_LAZY_IMPORTS=all`, exercising real work rather than `--help`. A passing suite covers only the paths it reaches.
+
+Before that, scan for guards that global mode defers. This script flags the `suppress` example above and the `finally` case, and found nothing in the benchmark environment's `site-packages`:
+
+```python
+import ast
+import pathlib
+import sys
+
+def risky(node: ast.AST, inside: bool = False):
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue  # always eager
+        if inside and isinstance(child, (ast.Import, ast.ImportFrom)):
+            yield child
+        if isinstance(child, (ast.Try, ast.TryStar)):
+            # try/except bodies stay eager; finally (or a bare else) does not on 3.15.3
+            for stmt in child.finalbody or child.orelse:
+                yield from risky(ast.Module([stmt], []), True)
+            continue
+        suppressing = isinstance(child, (ast.With, ast.AsyncWith)) and any(
+            "suppress" in ast.unparse(item.context_expr) for item in child.items
+        )
+        yield from risky(child, inside or suppressing)
+
+for path in pathlib.Path(sys.argv[1]).rglob("*.py"):
+    for node in risky(ast.parse(path.read_bytes(), filename=str(path))):
+        print(f"{path}:{node.lineno}: {ast.unparse(node)}")
+```
+
+It matches on the text `suppress`, so an aliased or custom context manager slips through, and it says nothing about registries or namespace walking. For those, search for imports whose names are never read, and for `locals()`, `globals()` or `vars()` at module level in the packages you depend on.
