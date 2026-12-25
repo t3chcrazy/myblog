@@ -1,0 +1,129 @@
+---
+title: "Runtime Cache bills fetch caching by the 8 KB, not by the call"
+slug: vercel-data-cache-runtime-cache-8kb-billing
+date: "2026-12-16"
+Category: Web
+dek: "Next.js fetch and unstable_cache move to Runtime Cache on Vercel, metered in 8 KB units. Entry size, not call count, now drives a bill that used to be zero."
+tags: ["nextjs", "caching", "serverless", "performance"]
+appliesTo: "Next.js 16.5.2, Vercel Runtime Cache (migration announced 2026-10-30)"
+related: ["nextjs-cache-components-storage-migration", "edge-vs-serverless-nextjs-deploy-target"]
+banner: "/banners/vercel-data-cache-runtime-cache-8kb-billing.png"
+bannerAlt: "Engraving of an iron balance scale with a bulging grain sack on one pan and two small weights hanging from the other."
+---
+
+Vercel is moving Next.js `fetch` caching and `unstable_cache` from Data Cache to Runtime Cache, and the code stays untouched while the meter changes. Data Cache reads and writes were unbilled; Runtime Cache bills each one in 8 KB units, rounded up per operation. That makes the size of every cached entry a cost driver, and a page that makes three cache reads can consume eighteen read units. This post measures that on Next.js 16.5.2 and shows the cheapest fix, which is to cache less per entry.
+
+<Primer>
+
+**Assumes you know:** the Next.js App Router, `fetch` cache options (`force-cache`, `next.revalidate`, `next.tags`), and how Vercel bills usage per project.
+
+**Key terms**
+
+- **Data Cache:** Vercel's storage behind `fetch` caching and `unstable_cache`. Until the migration, its reads and writes were not billed.
+- **Runtime Cache:** a regional, ephemeral key-value cache on Vercel, used by `getCache` from `@vercel/functions` and by `'use cache: remote'`.
+- **Read/write unit:** the billing quantum, 8 KB of data read from or written to Runtime Cache.
+- **Cache handler:** the Next.js interface (`get`, `set`, `revalidateTag`) that storage backends implement. The `cacheHandler` option configures it for `fetch`, ISR and route handler entries.
+
+**The story so far:** Next.js 13 introduced the Data Cache for the App Router. Next.js 16 added `'use cache: remote'`, which already wrote to Runtime Cache. The two layers had separate storage and separate billing.
+
+**Read first:** [Next.js Cache Components: the migration changes where cache lives](/nextjs-cache-components-storage-migration), for how the caching layers differ.
+
+</Primer>
+
+## Nothing changes in code, and the bill is the exception
+
+Vercel's [changelog entry of October 30, 2026](https://vercel.com/changelog/data-cache-is-moving-to-runtime-cache) says `fetch` caching and `unstable_cache` switch over on every Next.js version without code changes, and that "previously unbilled" reads and writes are charged at Runtime Cache rates. The [Runtime Cache pricing table](https://vercel.com/docs/runtime-cache#pricing) lists $0.40 to $0.64 per million read units and $4.00 to $6.40 per million write units, depending on the region where the function runs.
+
+The rollout is staggered. Teams created on or after October 30 get Runtime Cache by default. According to the changelog, Hobby teams with existing Data Cache usage migrate on December 10, 2026, Pro teams are notified of a date, and Enterprise teams are contacted by their account team. Existing Hobby and Pro teams can opt in early from CDN settings, and pricing applies from that moment. On Pro, usage draws from the $20 monthly infrastructure credit first. Hobby gets 1 million read units and 200,000 write units a month, and the [Runtime Cache docs](https://vercel.com/docs/runtime-cache#pricing) say exceeding them is not charged but "runtime cache is paused for the rest of the period".
+
+Vercel also lists upsides: [8x more storage per project on Pro](https://vercel.com/changelog/data-cache-is-moving-to-runtime-cache) (10x on Enterprise), and, per the [Data Cache page](https://vercel.com/docs/runtime-cache/data-cache#data-cache-is-unifying-with-runtime-cache), better behaviour under load and deeper observability. Those are Vercel's claims, and the pages I read give no benchmark for the load figure.
+
+## The meter counts 8 KB units per operation, not operations
+
+The [Vercel knowledge-base guide on Runtime Cache reads](https://vercel.com/kb/guide/optimize-runtime-cache-reads-on-vercel) is explicit: "Reads and writes are billed in 8 KB units rounded up for each operation," and "Reading a 1 KB entry uses one read unit, while reading a 100 KB entry uses 13." The Data Cache page's [optimization prompt](https://vercel.com/docs/runtime-cache/data-cache#optimize-your-data-cache-usage) adds that "Observability counts operations" and that each read or write counts once whatever its size, so the dashboard you check before migrating understates the unit count whenever entries are large.
+
+To see what a real page does, I put a logging `cacheHandler` in a Next.js 16.5.2 app (Node.js 22.23.5, `next start`, `cacheMaxMemorySize: 0` so every cache access reaches the handler). The page fetches three upstream payloads of roughly 1 KB, 20 KB and 100 KB: two with `cache: 'force-cache'` and `next.revalidate`, one through `unstable_cache`.
+
+```js
+// cache-handler.js: records each call and the serialized entry size
+const fs = require('fs')
+const store = new Map()
+module.exports = class Handler {
+  async get(key, ctx) {
+    const v = store.get(key)
+    const size = v ? Buffer.byteLength(JSON.stringify(v.value)) : 0
+    fs.appendFileSync('ops.log', JSON.stringify({ op: 'get', kind: ctx?.kind, hit: !!v, size }) + '\n')
+    return v || null
+  }
+  async set(key, data) {
+    store.set(key, { value: data, lastModified: Date.now() })
+    fs.appendFileSync('ops.log', JSON.stringify({ op: 'set', kind: data?.kind, size: Buffer.byteLength(JSON.stringify(data)) }) + '\n')
+  }
+  async revalidateTag() {}
+  resetRequestCache() {}
+}
+```
+
+Both `fetch` and `unstable_cache` entries arrived at the handler with `kind: 'FETCH'`, one `get` per cached call, and one `set` after each miss. The [`cacheHandler` reference](https://nextjs.org/docs/app/api-reference/config/next-config-js/incrementalCacheHandlerPath) documents `FETCH` as one of the entry kinds. A fully warm request produced three reads:
+
+| Cached call | Upstream payload | Entry size at the handler | Read units |
+| --- | --- | --- | --- |
+| `fetch` | ~1 KB | 1,654 bytes | 1 |
+| `fetch` | ~20 KB | 27,596 bytes | 4 |
+| `unstable_cache` | ~100 KB | 102,510 bytes | 13 |
+| **Per page view** | | | **18** |
+
+![Three cached calls on one page view, with entry sizes of 1,654, 27,596 and 102,510 bytes, become 1, 4 and 13 read units, for 18 units in total, although Observability counts only three reads.](/diagrams/vercel-data-cache-runtime-cache-8kb-billing-1.svg)
+
+Observability would report three reads. The bill sees eighteen. At a million page views a month, that is 18 million read units, or $7.20 to $11.52 at the published range. At ten million it is $72 to $115.20, the same three lines of code.
+
+## Entries are bigger than their payloads
+
+The 20 KB payload arrived as a 27,596-byte entry. Next.js stores `fetch` bodies as base64 strings, which inflates them by a third: the source of [`patch-fetch.ts`](https://github.com/vercel/next.js/blob/v16.5.2/packages/next/src/server/lib/patch-fetch.ts) builds the entry with `bodyBuffer.toString('base64')`, and I confirmed the same line in the installed 16.5.2 build. The 1 KB case rounds to one unit regardless, but the 20 KB case lands at 4 units instead of the 3 that raw size suggests.
+
+Whether Vercel meters the bytes Next.js hands the cache handler, or a compressed or re-encoded form, is not documented. Treat the table as an estimate from the handler boundary and compare it with your real Usage page after migration. The 100 KB `unstable_cache` result does not pay the base64 tax, since it stores JSON directly, which is why that row is within 0.1% of its payload.
+
+## Writes cost ten times a read, and every miss writes
+
+On the price list, a write unit costs ten times a read unit ($4.00 against $0.40 at the low end), and the [Data Cache optimization prompt](https://vercel.com/docs/runtime-cache/data-cache#optimize-your-data-cache-usage) says so in as many words: a write unit costs "about 10 times" a read unit. Each miss in my run produced one `set` of the same size as the later reads, so refilling the three-entry page costs 18 write units, equivalent in price to 180 read units.
+
+Two migration effects follow from that. First, Vercel [repopulates existing entries from live traffic](https://vercel.com/docs/runtime-cache/data-cache#data-cache-is-unifying-with-runtime-cache), so the first days after your cutover carry extra misses, extra origin requests and extra writes. Second, the cache is regional: the [Vercel blog](https://vercel.com/blog/simplifying-runtime-caching-on-vercel) says "Each region has its own cache" and that the service "doesn't check other regions for a cached copy." A function that runs in three regions fills and pays for three copies.
+
+The same KB guide notes that the Hit Rate column counts stale reads as hits, while the headline chart counts only fresh hits, and that after a miss "concurrent requests can repeat that work before the entry is populated". A page that expires at a busy moment can write more than once. The docs do not say whether a read that misses consumes a read unit, so the per-miss cost above is only the write side.
+
+## Cache less per entry
+
+The cheapest unit is the one you don't read. In the test app the 100 KB payload was only used for one field. Projecting that field inside the cached function, before the cache sees it, changed the entry from 102,510 bytes to 97 bytes:
+
+```tsx
+import { unstable_cache } from 'next/cache'
+
+const getHeadline = unstable_cache(
+  async () => {
+    const res = await fetch('https://api.example.com/article', { cache: 'no-store' })
+    const { headline } = await res.json()
+    return { headline } // cache the field you render, not the response
+  },
+  ['article-headline'],
+  { revalidate: 3600 },
+)
+```
+
+On the same three-call page, a warm view dropped from 18 read units to 6 (1 + 4 + 1), and a miss from 18 write units to 6. This is the same advice as the KB guide's "Group values that callers read together into one entry, within the 2 MB item limit" turned around: entries should hold what one render needs and no more. The Next.js documentation's [`use cache: remote` guidance](https://nextjs.org/docs/app/api-reference/directives/use-cache-remote#when-to-avoid-remote-caching) adds a second filter, which is to skip the remote cache when the operation is already fast (under about 50 ms), because the lookup may cost more than it saves. Now that lookups have a price, that applies to dollars too.
+
+## Where the documentation disagrees
+
+Three statements conflict, and the newest primary source should win. The [Data Cache page](https://vercel.com/docs/runtime-cache/data-cache) says that in Next.js 16 `fetch` and `unstable_cache` "continue to use Data cache as a separate layer", while the October 30 changelog says the switch applies on every version. The Data Cache page also says Pro teams share one cache, while the [Runtime Cache page](https://vercel.com/docs/runtime-cache#storage-scope-by-plan) gives each Pro project its own, and the changelog follows the latter. The changelog is the newest of these, so this post follows it, but check which layer your team is on in Observability before assuming either.
+
+A related limit applies to the other API. Per the [`@vercel/functions` reference](https://vercel.com/docs/functions/functions-api-reference/vercel-functions-package#getcache), `revalidateTag` and `revalidatePath` "do not invalidate the Runtime Cache" entries written through `getCache`, and the entry-size cap is 2 MB. The docs don't say how the Next.js and `getCache` tag spaces relate after the merge, so test an invalidation end to end rather than assume.
+
+## Before your migration date
+
+Treat the change as a bill to estimate, not a code migration:
+
+1. Read your current Data Cache reads and writes in Observability, then multiply by your average entry size in 8 KB units. The Data Cache optimization prompt warns that averaging sizes understates units when they vary, so work from the largest entries first.
+2. Log entry sizes with a handler like the one above, or sort the entries table by size, and cache projections instead of full responses wherever a render uses a few fields.
+3. Lengthen `revalidate` on data that rarely changes and switch to `revalidateTag` for the rest. Every expiry is a write at ten times the price.
+4. Leave small entries alone. A 1 KB entry is one unit, and on Pro the $20 credit covers a large number of them: a million page views of the 6-unit page above cost $2.40 to $3.84 before the credit.
+
+Hobby teams, whose migration date has already passed, should check how close they are to the 1 million read unit allowance, because the penalty for exceeding it is a paused cache rather than a bill.
