@@ -38,3 +38,7 @@ The blog pipeline's source of topics. See [decision](.scratch/wayfinder/tickets/
 - [x] React 19.3 View Transitions and Fragment Refs: what is stable and what still needs a framework
 - [ ] Next.js 16.4 `next upgrade --agent` and Skills: how agent-driven framework upgrades work and where they fail
 - [ ] Vercel Runtime Cache vs. Data Cache unification: what changes for `fetch` and `unstable_cache` billing
+- [x] Python 3.15 lazy imports (PEP 810): what global lazy mode breaks that the explicit keyword does not
+- [ ] npm 12's closed-by-default installs: what `allowScripts`, git and remote-URL approvals change in CI
+- [ ] React Native after the New Architecture cutover: which legacy APIs are gone and what still compiles
+- [ ] LLM model retirements across Claude, OpenAI and Gemini: what pinning a version buys and when it expires
