@@ -38,3 +38,4 @@ The blog pipeline's source of topics. See [decision](.scratch/wayfinder/tickets/
 - [x] React 19.3 View Transitions and Fragment Refs: what is stable and what still needs a framework
 - [x] Next.js 16.4 `next upgrade --agent` and Skills: how agent-driven framework upgrades work and where they fail
 - [x] Vercel Runtime Cache vs. Data Cache unification: what changes for `fetch` and `unstable_cache` billing
+- [x] npm 12's closed-by-default installs: what `allowScripts`, git and remote-URL approvals change in CI

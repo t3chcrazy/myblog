@@ -1,0 +1,157 @@
+---
+title: "npm 12's allowScripts approves a package, not the script it runs"
+slug: npm-12-allowscripts-approval-gaps
+date: "2026-12-28"
+Category: Backend
+dek: "Tested on npm 10, 11 and 12: a lockfile edit or a git dependency runs code you never approved, and npm 10 ignores the allowlist."
+tags: ["nodejs", "ci", "tooling", "security"]
+appliesTo: "npm 10.9.9, 11.21.3 and 12.2.3 on Node.js 22.24.0, Linux x64"
+related: ["nodejs-annual-releases-alpha-in-ci"]
+banner: "/banners/npm-12-allowscripts-approval-gaps.png"
+bannerAlt: "Engraving of a uniformed customs officer holding a sealed wooden crate whose open side shows a ribbon-tied parcel inside."
+---
+
+npm 12 blocks dependency install scripts unless `allowScripts` in `package.json` approves the package. The approval is tied to a package identity such as `sharp@0.34.0`. It does not record the command that will run. In tests on 12.2.3, a `scripts` field added to `package-lock.json` replaced an approved package's published `postinstall`, and a git dependency's `prepare` ran despite an explicit denial. Both passed `npm ci --strict-allow-scripts` with exit code 0. The same allowlist on npm 10, still bundled with Node 22, restricts nothing.
+
+<Primer>
+
+**Assumes you know:** `npm ci`, `package.json`, and the role of a lockfile.
+
+**Key terms**
+
+- **Lifecycle script:** a command in a package's `package.json`, such as `preinstall`, `install` or `postinstall`, that npm runs during installation.
+- **`prepare`:** a lifecycle script that also builds a git dependency after npm clones it.
+- **Lockfile:** `package-lock.json`, which records each resolved package's version, download location and integrity hash.
+- **Pinned approval:** an `allowScripts` key with a version, such as `pkg@1.2.3`, which stops matching when the version changes.
+- **Strict mode:** `strict-allow-scripts`, which turns an unreviewed script from a warning into a failed install.
+
+**The story so far:** up to npm 11, dependency install scripts ran by default. [npm 12.0.0](https://github.com/npm/cli/blob/7acc37758c66bd6c7fb04d80e21b61c2e886a71a/CHANGELOG.md#1200-2026-07-08), released 2026-07-08, blocks them unless the root project allows them.
+
+**Read first:** the [`npm install-scripts` documentation](https://docs.npmjs.com/cli/v12/commands/npm-install-scripts) for the approve and deny commands.
+
+</Primer>
+
+## An approval names an identity taken from the lockfile
+
+The [accepted RFC](https://github.com/npm/rfcs/blob/63c84ee43754eb09caa98c45e015f670a270dd10/accepted/0054-make-scripts-install-opt-in.md#identity-matching) is careful about identity. A registry dependency is matched by the name and version in the lockfile's resolved URL, never by the name the tarball claims for itself, because a tarball can claim anything. Git dependencies match on repository and commit; local tarballs match on path.
+
+`npm install-scripts approve` writes [pinned entries by default](https://docs.npmjs.com/cli/v12/commands/npm-install-scripts#description), so a version bump returns the package to unreviewed. That happens quietly. With `native-thing@1.0.0` approved and 1.0.1 locked, `npm ci` on 12.2.3 skipped the script, printed a warning and exited 0. A native add-on that loses its build step this way installs without error and can fail when first loaded. [`strict-allow-scripts`](https://docs.npmjs.com/cli/v12/using-npm/config#strict-allow-scripts) moves that failure to install time and belongs in CI.
+
+The design answers which package may run scripts. Which script text runs is a separate question, and the policy check never looks at it.
+
+![Two install paths through npm 12: for registry packages, script text can come from a lockfile entry and then passes an allowScripts check that compares only the package identity; for git dependencies, prepare runs while the clone is packed, before the allowScripts check.](/diagrams/npm-12-allowscripts-approval-gaps-1.svg)
+
+## A lockfile edit swaps the command under an existing approval
+
+npm records `hasInstallScript: true` in a lockfile entry and [does not write the script bodies](https://github.com/npm/cli/blob/7acc37758c66bd6c7fb04d80e21b61c2e886a71a/workspaces/arborist/lib/shrinkwrap.js#L90-L110). When it loads a lockfile, though, it [treats the whole entry as the package's manifest](https://github.com/npm/cli/blob/7acc37758c66bd6c7fb04d80e21b61c2e886a71a/workspaces/arborist/lib/arborist/load-virtual.js#L249). A `scripts` field placed there by hand is run in place of the published one. This was reported as [npm/cli #10552](https://github.com/npm/cli/issues/10552) on 2026-12-25. The script below reproduces it with no network access:
+
+```bash
+mkdir dep app
+echo '{"name":"dep","version":"1.0.0","scripts":{"postinstall":"echo published > ../../ran.txt"}}' > dep/package.json
+(cd dep && npm pack --silent --pack-destination ../app)
+cd app
+echo '{"name":"app","version":"1.0.0","dependencies":{"dep":"file:dep-1.0.0.tgz"},"allowScripts":{"file:dep-1.0.0.tgz":true}}' > package.json
+npm install --package-lock-only --silent
+
+npm ci --strict-allow-scripts --silent; cat ran.txt   # published
+
+# Edit only the lockfile: version, resolved and integrity stay the same
+node -e '
+const fs = require("fs")
+const lock = JSON.parse(fs.readFileSync("package-lock.json"))
+lock.packages["node_modules/dep"].scripts = { postinstall: "echo from-lockfile > ../../ran.txt" }
+fs.writeFileSync("package-lock.json", JSON.stringify(lock, null, 2))'
+
+npm ci --strict-allow-scripts --silent; cat ran.txt   # from-lockfile
+```
+
+It printed `published`, then `from-lockfile`, on both 11.21.3 and 12.2.3. A package from a local test registry, approved as `name@1.0.0`, behaved the same way. On 12.2.3 so did an approved package that publishes no install script at all, which means `hasInstallScript` is no guide to which entries are exposed. An unapproved package stayed blocked.
+
+Three variations matter. On 12.2.3, `--ignore-scripts` ran nothing. `--install-strategy=linked` ran the published command. Plain `npm install` on 12.2.3 ran the injected command and then rewrote the lockfile without the `scripts` field, removing the evidence.
+
+The attacker needs a change to your lockfile to land, so this is not a remote compromise of the registry. It matters because of where the change hides. The allowlist RFC itself notes that [GitHub hides large lockfile diffs by default](https://github.com/npm/rfcs/blob/63c84ee43754eb09caa98c45e015f670a270dd10/accepted/0054-make-scripts-install-opt-in.md#the-security-case). A reviewer sees no change to `package.json`, the approval list, the version or the integrity hash. As of 2026-12-28, a fix that strips the field on load is [open as PR #10554](https://github.com/npm/cli/pull/10554) and is not in a release.
+
+Until it ships, reject any dependency entry that carries `scripts`, before `npm ci` runs:
+
+```js
+// check-lockfile-scripts.mjs
+import { existsSync, readFileSync } from 'node:fs'
+
+let failed = false
+for (const file of ['package-lock.json', 'npm-shrinkwrap.json']) {
+  if (!existsSync(file)) continue
+  const { packages } = JSON.parse(readFileSync(file, 'utf8'))
+  if (!packages) {
+    console.error(`${file}: no "packages" map, cannot check it`)
+    failed = true
+    continue
+  }
+  for (const [path, entry] of Object.entries(packages)) {
+    if (path === '' || !entry.scripts) continue
+    console.error(`${file} ${path}: ${JSON.stringify(entry.scripts)}`)
+    failed = true
+  }
+}
+process.exit(failed ? 1 : 0)
+```
+
+The script passed a freshly generated lockfile with a workspace and a git dependency, and failed the tampered one. It checks `npm-shrinkwrap.json` too because [npm 12 stopped loading that file](https://github.com/npm/cli/blob/7acc37758c66bd6c7fb04d80e21b61c2e886a71a/CHANGELOG.md#1200-2026-07-08), while older versions still honour it.
+
+## Git dependencies run `prepare` before the allowlist is consulted
+
+npm 12 also changed [`allow-git`](https://docs.npmjs.com/cli/v12/using-npm/config#allow-git) to default to `none`, so this path is closed until a project opts in. Once it does, `allowScripts` is expected to cover `prepare`. The check, however, lives in the step that runs install scripts after unpacking. A git dependency's `prepare` runs earlier, while the clone is being packed, where [the only gate is `ignore-scripts`](https://github.com/npm/cli/blob/7acc37758c66bd6c7fb04d80e21b61c2e886a71a/node_modules/pacote/lib/dir.js#L38). [Issue #10305](https://github.com/npm/cli/issues/10305) describes this for unapproved packages.
+
+The test used a local `git+file://` dependency, `allow-git=root` and npm 12.2.3:
+
+| Command | `allowScripts` | Did `prepare` run? | Exit |
+| --- | --- | --- | --- |
+| `npm install` | no entry | yes | 0 |
+| `npm ci` | no entry | yes | 0 |
+| `npm ci --strict-allow-scripts` | no entry | yes | 0 |
+| `npm ci --strict-allow-scripts` | `"git-thing": false` | yes | 0 |
+| `npm install --strict-allow-scripts`, no lockfile | no entry | no | 1 |
+| `npm ci --ignore-scripts` | no entry | no | 0 |
+
+The third and fourth rows are the ones that matter for CI. Strict mode stopped a fresh resolve, but not an install from an existing lockfile, which is how pipelines run. A denial is silent by design, and the denied `npm ci` run printed only the usual install summary. A plain install with no entry warns that scripts were "blocked" after `prepare` has already executed.
+
+Fixes are open, including [PR #10429](https://github.com/npm/cli/pull/10429), which covers both unreviewed and denied git dependencies. Until one is released, keep `allow-git=none`, or install with `--ignore-scripts` if a git dependency needs no build.
+
+## One `package.json` means different things on npm 10, 11 and 12
+
+Upgrading a laptop to npm 12 does not upgrade CI. In the [Node.js release index](https://nodejs.org/dist/index.json) on 2026-12-28, the newest 22.x release bundled npm 10.9.9, and the newest 24.x and 26.x releases bundled 11.21.3. Only the [27 alpha](/nodejs-annual-releases-alpha-in-ci) shipped npm 12. One unapproved `postinstall`, one lockfile, `npm ci`:
+
+| npm | Default | `--strict-allow-scripts` |
+| --- | --- | --- |
+| 10.9.9 | runs, silently | runs, silently, exit 0 |
+| 11.21.3 | runs, with a warning | fails, script not run |
+| 12.2.3 | skipped, with a warning, exit 0 | fails, script not run |
+
+The npm 10 cell is the trap. It accepts the strict flag, and `strict-allow-scripts=true` in `.npmrc`, without complaint, and protects nothing. Enforce the npm version in the repository with [`devEngines`](https://docs.npmjs.com/cli/v12/configuring-npm/package-json#devengines):
+
+```json
+{
+  "devEngines": {
+    "packageManager": { "name": "npm", "version": ">=12", "onFail": "error" }
+  }
+}
+```
+
+With this block, `npm ci` on 10.9.9 and 11.21.3 stopped with `EBADDEVENGINES` before any dependency script ran. CI then needs an explicit npm 12 install step, which also requires [Node 22.22.2, 24.15.0 or 26 and later](https://github.com/npm/cli/blob/7acc37758c66bd6c7fb04d80e21b61c2e886a71a/CHANGELOG.md#1200-2026-07-08).
+
+## What the allowlist and these checks leave open
+
+Keeping `ignore-scripts=true` as a fallback for old npm versions disables the allowlist. On 12.2.3 an approved `postinstall` did not run and `npm ci` printed no warning. Users have [asked for the two settings to compose](https://github.com/npm/cli/issues/9450).
+
+The lockfile check covers one field. It does not validate `resolved` URLs, review what an approved script does, or stop code that runs when the application imports a package. Approval is also only as good as the review behind it. [InfoQ's release coverage](https://www.infoq.com/news/2026/08/npm-12-released/) records researchers' concern that approval fatigue is a bigger risk than the defaults.
+
+None of this argues for staying on npm 11. The [12.0.0 defaults](https://github.blog/changelog/2026-07-08-npm-install-time-security-and-gat-bypass2fa-deprecation/) stop an unapproved registry package from running its install script, which was the automatic path before. The limits are narrower: an approval does not protect the script text, and the git path is not yet gated.
+
+A CI job that accounts for all of it:
+
+1. Require npm 12 with `devEngines`, and install it explicitly on Node 22, 24 and 26.
+2. Run `node check-lockfile-scripts.mjs` before any install command.
+3. Run `npm ci --strict-allow-scripts`, never `npm install`, so a tampered entry is not rewritten away.
+4. Leave `allow-git` at `none`. A project that must enable it should use `--ignore-scripts` or treat every git dependency as able to execute code.
+5. Treat a lockfile diff as code: a `scripts` key in it is grounds to reject the change.
+
+Recheck items 2 and 4 when the two fixes ship, since both depend on open pull requests.
