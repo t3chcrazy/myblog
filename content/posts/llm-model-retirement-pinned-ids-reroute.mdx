@@ -1,0 +1,179 @@
+---
+title: "Model retirements: a pinned ID can fail, or answer as another model"
+slug: llm-model-retirement-pinned-ids-reroute
+date: "2026-12-31"
+Category: AI
+dek: "Claude, OpenAI and Gemini retire model IDs differently. Gemini reroutes some to other models at other prices, so watching for errors is not enough."
+tags: ["llm-apis", "reliability", "ci", "release-management"]
+appliesTo: "Vendor docs read 31 December 2026; anthropic 2.25.0, openai 3.77.0, google-genai 3.12.0 (Python)"
+banner: "/banners/llm-model-retirement-pinned-ids-reroute.png"
+bannerAlt: "Engraving of a railway signalman working the handle on top of a signal post between two sections of track."
+related: ["prompt-caching-invalidation-claude-openai-gemini", "structured-outputs-schema-subsets-llm-apis"]
+---
+
+Pinning a model ID buys a different promise from each of the three large LLM APIs. When a Claude or OpenAI model reaches its end date, requests for it stop working. Several Gemini IDs have instead kept answering, from a different model and at that model's price: since 1 December 2026, a call to `gemini-2.5-pro` has been served by Gemini 3.8 Flash. An alert on failed requests catches the first behaviour and misses the second, so a production service needs to watch retirement dates and the model that served each response.
+
+<Primer>
+
+**Assumes you know:** how to call a chat or generation API from a backend service, how per-token pricing works for input and output, and how a scheduled CI job reports a failure.
+
+**Key terms**
+
+- **Model ID:** the string sent in the `model` field, such as `gpt-4o-2024-08-06`. A pinned or snapshot ID names one fixed version.
+- **Alias:** a name the vendor can repoint to a newer version, such as `gemini-flash-latest`.
+- **Deprecated:** the vendor has announced the model's retirement. It still answers, usually until a stated date.
+- **Shutdown or retirement:** the end date itself. Vendors use either word.
+- **Rerouting:** the API accepts the old ID and serves the request with a different model.
+- **Models API:** an endpoint that lists a vendor's models and returns metadata about each one, without generating any text.
+
+**The story so far:** the usual defence against model changes has been to pin an exact ID and migrate when the vendor announces an end date.
+
+**Read first:** [Structured outputs: three APIs, three JSON Schema subsets](/structured-outputs-schema-subsets-llm-apis), for one way a replacement from another vendor can reject a working request.
+
+</Primer>
+
+## End of life means an error on two APIs and often a reroute on the third
+
+Anthropic is the most explicit. Its [model deprecations page](https://platform.claude.com/docs/en/about-claude/model-deprecations#migrating-to-replacements) says requests to retired models fail, with a 404 `not_found_error` on the Claude API. It also promises that a model ID is a fixed snapshot: [Anthropic does not update the weights or configuration](https://platform.claude.com/docs/en/about-claude/models/model-ids-and-versions#dateless-ids-are-pinned-snapshots) of an existing ID. The shorter names for 4.5-generation models, such as `claude-haiku-4-5`, are aliases and sit outside that promise.
+
+OpenAI defines shutdown as the point where [the model no longer accepts requests](https://developers.openai.com/api/docs/deprecations) through the standard API, and notes that some customers can arrange dedicated capacity past that date. It warns that a `model_not_found` error [does not by itself confirm retirement](https://developers.openai.com/api/docs/deprecations#migration-guidance), since access problems produce it too.
+
+Google's definition reads the same way: a shut-down model is "completely turned off, and the endpoint is no longer available." The tables [on the same page](https://aistudio.google.com/docs/deprecations) then list exceptions. `gemini-2.5-pro` and `gemini-2.5-flash` carry a shutdown date of 1 December and route to `gemini-3.8-flash` and `gemini-3.5-flash-lite`. `gemini-4-argon` has routed to `gemini-4-carbon` since 15 December, for existing projects only. `gemini-3.5-flash` and `gemini-3.7-flash` route to newer Flash models while their endpoints stay up. Rerouting is not universal: the Lyria RealTime music model was shut down on 15 December [with no automatic rerouting](https://aistudio.google.com/docs/deprecations#lyria-deprecated-models).
+
+![What happens to a request after a model ID reaches its end date: Claude and OpenAI requests fail, while some Gemini IDs are served by a replacement model, so only a date check and a served-model check catch all three.](/diagrams/llm-model-retirement-pinned-ids-reroute-1.svg)
+
+## Notice runs from weeks to six months, and the floors have gaps
+
+The published minimums differ widely:
+
+| Vendor | Minimum notice |
+| --- | --- |
+| Anthropic | [60 days](https://platform.claude.com/docs/en/about-claude/model-deprecations#notifications) for publicly released models |
+| OpenAI | [6 months for generally available models](https://developers.openai.com/api/docs/deprecations#model-deprecation-notice-periods), 3 for specialized variants and image models, as little as 2 weeks for previews |
+| Gemini | [2 weeks for preview models](https://aistudio.google.com/docs/models#model-versions) and before a `latest` alias moves; no figure given for stable models |
+
+A minimum is not always what a given model gets. OpenAI's table announces the end of `gpt-4o`, `gpt-4o-mini`, `gpt-4.1` and `gpt-4.1-mini` on [14 October 2026 with a shutdown of 14 January 2027](https://developers.openai.com/api/docs/deprecations#2026-10-14-gpt-4-series-model-deprecations). That is three months, although the policy lower on the same page says at least six for generally available models and allows less only for safety or compliance reasons. The table gives no reason. Plan from the date in the row, not from the policy.
+
+Google's page calls its table dates the [earliest possible](https://aistudio.google.com/docs/deprecations) and says the exact date will follow with advance notice. The changelog entry that announced [automatic routing for the 2.5 models](https://aistudio.google.com/docs/changelog#11-02-2026) is dated 2 November, 29 days before it took effect. The entry for [`gemini-3.5-flash`](https://aistudio.google.com/docs/changelog#10-08-2026), released in May, already describes requests as routed when it appears on 8 October; I found no earlier changelog entry announcing it.
+
+Platform matters too. Anthropic's dates cover the platforms it operates, while Amazon Bedrock and Google-managed Claude set their own. Claude Sonnet 4.5 was retired on the Claude API on 30 November and [remains available, as deprecated, on `bedrock-runtime`](https://platform.claude.com/docs/en/about-claude/model-deprecations#deprecation-history).
+
+## A reroute changes the model, the request rules and the bill
+
+A rerouted request keeps succeeding while three things move underneath it.
+
+The first is output. A different model produces different answers, and any evaluation run against the old one no longer describes production.
+
+The second is which requests are valid. For `gemini-3.5-flash`, Google states that routing to 3.6 Flash [introduces breaking changes](https://aistudio.google.com/docs/deprecations#gemini-3-models): a request ending in a `model` turn now returns a 400, and in-range `temperature` and `top_p` values are silently ignored. The newer models that receive 2.5 traffic are documented to [reject a trailing model turn](https://aistudio.google.com/docs/whats-new-gemini-3.6#prefilled-model-turn-validation) as well, so a 2.5 integration that prefills responses should expect errors. I could not send live Gemini requests to confirm how rerouted calls treat old parameters.
+
+The third is price. For prompts up to 200,000 tokens, Google Cloud still [lists Gemini 2.5 Pro](https://cloud.google.com/model-garden/pricing) at $1.25 per million input tokens and $10 per million output tokens. Its Gemini API replacement costs [$0.75 and $3.75 through 31 December, then $1.50 and $7.50](https://aistudio.google.com/docs/pricing#gemini-3.8-flash) from 1 January 2027. From that date, input costs 20% more than on 2.5 Pro and output 25% less. The two cancel at ten input tokens per output token:
+
+| Workload (tokens) | 2.5 Pro list | 3.8 Flash from 1 January | Change |
+| --- | --- | --- | --- |
+| 1M input, 50k output | $1.75 | $1.875 | +7% |
+| 1M input, 200k output | $3.25 | $3.00 | −8% |
+
+Those figures hold token counts constant and ignore caching. A new model may spend a different number of thinking tokens, which are billed as output.
+
+Flash users see no change in headline price: 2.5 Flash [launched at $0.30 and $2.50](https://developers.googleblog.com/en/gemini-2-5-thinking-model-updates/), and [3.5 Flash-Lite lists the same](https://aistudio.google.com/docs/pricing#gemini-3.5-flash-lite). They moved from a Flash model to a Flash-Lite one, and Google Search grounding [switched from per-prompt to per-query billing](https://aistudio.google.com/docs/deprecations#gemini-2.5-flash-models). A model change also means a cold [prompt cache](/prompt-caching-invalidation-claude-openai-gemini).
+
+## Two Models APIs report the end date, so CI can check it
+
+Anthropic's [Models API](https://platform.claude.com/docs/en/api/models/list) returns a `lifecycle` of `active`, `deprecated` or `retired`, plus `retires_at`. OpenAI's [model object](https://developers.openai.com/api/reference/resources/models/methods/retrieve) has `shutdown_date`, and OpenAI [recommends checking it in CI](https://developers.openai.com/api/docs/deprecations#best-practices). Gemini's `Model` resource has no lifecycle field in the [v1beta discovery document](https://generativelanguage.googleapis.com/$discovery/rest?version=v1beta) (revision 20261229), so its dates have to be copied by hand.
+
+```python
+"""Fail CI when a pinned model is near shutdown."""
+import sys
+from datetime import date, timedelta
+
+import anthropic
+import openai
+
+# Hand-kept, because the Gemini Models resource has no lifecycle field.
+# None means the deprecations page announces no shutdown date.
+PINNED = {
+    "anthropic": ["claude-opus-4-5-20251101", "claude-sonnet-5-6"],
+    "openai": ["gpt-4o-2024-08-06", "gpt-6-luna"],
+    "gemini": {"gemini-2.5-flash": date(2026, 12, 1), "gemini-3.8-flash": None},
+}
+
+
+def anthropic_end(client, model):
+    info = client.models.retrieve(model)
+    if info.lifecycle == "retired":
+        return date.min
+    if info.retires_at:
+        return info.retires_at.date()
+    # Deprecated without a date still needs a person to look.
+    return date.min if info.lifecycle == "deprecated" else None
+
+
+def openai_end(client, model):
+    value = client.models.retrieve(model).shutdown_date
+    return date.fromisoformat(value) if value else None
+
+
+def problems(today, horizon=timedelta(days=45)):
+    checks = [
+        ("anthropic", anthropic.Anthropic, anthropic_end),
+        ("openai", openai.OpenAI, openai_end),
+    ]
+    for vendor, make_client, end_of in checks:
+        client = make_client()
+        for model in PINNED[vendor]:
+            try:
+                end = end_of(client, model)
+            except (anthropic.NotFoundError, openai.NotFoundError):
+                yield f"{vendor}:{model} not found (retired, or no access)"
+                continue
+            if end and end - today <= horizon:
+                yield f"{vendor}:{model} ends {end}"
+    for model, end in PINNED["gemini"].items():
+        if end and end - today <= horizon:
+            yield f"gemini:{model} ends {end}"
+
+
+if __name__ == "__main__":
+    found = list(problems(date.today()))
+    print("\n".join(found) or "all pinned models clear")
+    sys.exit(1 if found else 0)
+```
+
+I ran this with the SDK versions above against a local server returning the documented response shapes, not against the live APIs. On 31 December it exits 1 and prints:
+
+```text
+anthropic:claude-opus-4-5-20251101 ends 2027-01-22
+openai:gpt-4o-2024-08-06 ends 2027-01-14
+gemini:gemini-2.5-flash ends 2026-12-01
+```
+
+Run it on a schedule as well as on pull requests, because a repository with no commits this month can still lose a model. Use a key from the production project, since model access differs between keys.
+
+## SDK warnings are a weak early signal
+
+The Anthropic Python SDK keeps a [hard-coded list of deprecated IDs](https://github.com/anthropics/anthropic-sdk-python/blob/v2.25.0/src/anthropic/_data/deprecated_models.py) and raises a `DeprecationWarning` when a request names one. Python [hides that warning category by default](https://docs.python.org/3/library/warnings.html#default-warning-filter) unless the calling code is in `__main__`. In a test on Python 3.13 with SDK 2.25.0, a `claude-opus-4-5` call made from an imported module printed nothing, while the same code run as `__main__` warned. A targeted filter turns it into a failure in tests:
+
+```python
+import warnings
+
+warnings.filterwarnings(
+    "error", message=r"The model '.*' is deprecated", category=DeprecationWarning
+)
+```
+
+The list also shrinks. Version [2.14.0](https://github.com/anthropics/anthropic-sdk-python/blob/v2.14.0/src/anthropic/_data/deprecated_models.py) included the Sonnet 4.5 IDs; 2.15.0, published on the retirement date, removed them. A service that upgrades after a retirement gets no local warning for the dead ID, only the API's 404. The 2.25.0 list holds only the two Opus 4.5 IDs, although the docs table also marks `claude-mythos-preview` as deprecated.
+
+## The check cannot see everything, so verify the served model
+
+A date check has limits. The hand-kept Gemini dates go stale unless someone rereads the page. A rerouted ID has no error to catch, and a `latest` alias can move without any retirement at all.
+
+For Gemini, the response offers a second signal. `generateContent` returns [`modelVersion`](https://aistudio.google.com/api-reference/generate-content), described as the model version used to generate the response, and the v1beta schema also has a `modelStatus` with a stage and `retirementTime`. The Python SDK exposes them as `response.model_version` and `response.model_status`. Log both, and alert when `model_version` does not match what was requested. I confirmed only that the SDK parses these fields from a mocked response. Google's pages do not say what a rerouted call reports in them, so test one of your own before relying on the alert.
+
+A workable rule for any service with a pinned model:
+
+1. Fail the scheduled check when a pinned ID ends within a window at least as long as your evaluation and rollout take. The 45 days above is a placeholder that sits inside Anthropic's 60-day floor.
+2. Record the served model on every response and treat a mismatch as an incident.
+3. Choose the replacement and run your evaluations before the date, including the request parameters and the price at your own input-to-output ratio.
+4. Subscribe a shared address to vendor deprecation mail, then confirm the dates for the platform you call.
+
+The next dates are close: OpenAI's `tts-1` speech models on 6 January, `gpt-4o` and `gpt-4.1` on 14 January, Claude Opus 4.5 on 22 January, and the Gemini 2.5 TTS previews on 30 January. Search your configuration for those IDs now, along with the Gemini IDs that already reroute.
