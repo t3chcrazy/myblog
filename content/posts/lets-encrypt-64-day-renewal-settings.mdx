@@ -1,0 +1,145 @@
+---
+title: "64-day certificates: why passing a 45-day test proves little"
+slug: lets-encrypt-64-day-renewal-settings
+date: "2027-01-01"
+Category: Backend
+dek: "Some fixed renewal settings behave worse at 64 days than at 45, and ARI mostly rescues late ones, not early ones. Measured across six ACME clients."
+tags: ["tls", "reliability", "deployment", "tooling"]
+appliesTo: "certbot 5.12.1, acme.sh 3.1.2 and 3.1.8, lego 4.35.2 and 5.10.3, cert-manager 1.22.0, Traefik 3.8.3, CertMagic 0.25.6"
+banner: "/banners/lets-encrypt-64-day-renewal-settings.png"
+bannerAlt: "Engraving of a tall hourglass with its sand running out, standing beside an iron padlock and two keys."
+---
+
+On February 10, 2027, Let's Encrypt's default certificates [drop from 90 days to 64](https://community.letsencrypt.org/t/64-day-certificates-on-the-classic-profile-in-staging/252148), and a rehearsal on the 45-day profile does not prove a setup is ready for it. Running six ACME clients' renewal code at 90, 64 and 45 days shows that a single cert-manager setting renews on day 30, then day 4, then day 30 again. It also shows that ACME Renewal Information (ARI), the recommended safety net, pulls late renewals forward but in several clients cannot hold early ones back.
+
+<Primer>
+
+**Assumes you know:** what a TLS certificate is, and that an ACME client such as certbot renews it automatically.
+
+**Key terms**
+
+- **ACME:** the protocol a client uses to prove control of a domain and obtain a certificate.
+- **ARI:** an ACME extension ([RFC 9773](https://www.rfc-editor.org/rfc/rfc9773)) through which the certificate authority suggests a time window for renewing each certificate.
+- **Lifetime:** the span between a certificate's `notBefore` and `notAfter` timestamps.
+- **Profile:** a named certificate type a client can request from Let's Encrypt; `classic` is the default, `tlsserver` is an opt-in.
+- **Pebble:** a small ACME server from Let's Encrypt, built for testing clients.
+
+**The story so far:** with 90-day certificates, renewing 30 days before expiry and renewing two thirds of the way through were the same instruction, so nobody had to choose between them.
+
+</Primer>
+
+## The February change lands at the next renewal
+
+Nothing already issued is affected. Every certificate issued or renewed from February 10 on is valid for 64 days unless the client asks for a shorter profile, and the [announced schedule](https://letsencrypt.org/2025/12/02/from-90-to-45#timeline-of-changes) takes the default to 45 days on February 16, 2028. The same date cuts the authorization reuse period (how long a passed domain check stays valid) to 10 days, so a certificate ordered more than 10 days after the last check needs a fresh challenge.
+
+Let's Encrypt's advice is to use ARI and, [as a backstop](https://letsencrypt.org/docs/integration-guide/#when-to-renew), renew when a third of the lifetime is left. The [announcement](https://letsencrypt.org/2025/12/02/from-90-to-45#action-required) warns that a hardcoded 60-day interval will no longer be sufficient. It does not say what your client does with a number you typed in two years ago.
+
+![One 64-day certificate, day 0 to day 64, with the age at which different settings first renew it: day 4 for a 60-day renew-before value, day 34 for Traefik's default, day 43 for lifetime-based defaults, day 54 for Traefik set to 1536 hours, and day 59 for acme.sh 3.1.2.](/diagrams/lets-encrypt-64-day-renewal-settings-1.svg)
+
+## Defaults scale with the lifetime, fixed numbers do not
+
+The table gives the certificate's age, in days, when each configuration first renews it with ARI out of the picture.
+
+| Configuration | 90-day | 64-day | 45-day |
+| --- | --- | --- | --- |
+| cert-manager, CertMagic (Caddy), lego 5 defaults; certbot 5 default | 60 | 42.7 | 30 |
+| Traefik default (`certificatesDuration: 2160`) | 60 | 34 | 15 |
+| Traefik `certificatesDuration: 1536` | 80 | 54 | 35 |
+| cert-manager `renewBefore: 720h` | 60 | 34 | 15 |
+| cert-manager `renewBefore: 1440h` | 30 | 4 | 30 |
+| certbot `renew_before_expiry = 60 days` | 30 | 4 | 0 |
+| lego 5 `--renew-days 60` | 30 | 4 | 0 |
+| acme.sh 3.1.2, default or `--days 60` | 59 | 59 | 59 (expired) |
+
+"0" means the certificate is due the moment it is issued. lego 5 also moves its default date by [up to 5% of the lifetime](https://github.com/go-acme/lego/blob/v5.10.3/cmd/internal/clock/renewclock.go) either way, a jitter the table leaves out. lego 4 defaults to a fixed [30 days before expiry](https://github.com/go-acme/lego/blob/v4.35.2/cmd/cmd_renew.go) and truncates partial days, so it renews on days 59, 33 and 14.
+
+A 30-day margin, whether written as `720h` or inherited from Traefik's default, is wasteful rather than dangerous: it leaves time at every lifetime, but at 45 days it renews every 15.
+
+One operational side effect applies even to healthy defaults. Renewing two thirds of the way through a 64-day certificate leaves about 21 days of validity, so an expiry alert set to fire below 30 days remaining will page on every certificate, every cycle.
+
+## A 45-day rehearsal can pass while 64 days churns
+
+The obvious way to prepare is to opt in to the 45-day `tlsserver` profile and reason that anything surviving 45 will survive 64. cert-manager's `renewBefore` breaks that reasoning, because the [function that applies it](https://github.com/cert-manager/cert-manager/blob/v1.22.0/pkg/util/pki/renewaltime.go#L140) honours the value only if it is shorter than the certificate's actual lifetime. Otherwise it falls back to renewing two thirds of the way through.
+
+A value of `1440h` (60 days) is shorter than 64 days, so it is honoured, and the certificate is due four days after issuance. It is longer than 45 days, so it is ignored, and the certificate renews on a sensible day 30. This test, placed in a directory inside the cert-manager 1.22.0 module and run with `go test -v`, produces the cert-manager rows above:
+
+```go
+package zz
+
+import (
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/cert-manager/cert-manager/pkg/util/pki"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+func TestRenewalDay(t *testing.T) {
+	issued := time.Date(2027, 3, 1, 0, 0, 0, 0, time.UTC)
+	renewBefore := &metav1.Duration{Duration: 1440 * time.Hour}
+	for _, days := range []int{90, 64, 45} {
+		expires := issued.Add(time.Duration(days) * 24 * time.Hour)
+		at, err := pki.RenewalTime(issued, expires, renewBefore, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Println(days, at.Sub(issued).Hours()/24) // 90 30, 64 4, 45 30
+	}
+}
+```
+
+The admission check does not catch this, because it compares `renewBefore` with the [requested `spec.duration`](https://cert-manager.io/docs/usage/certificate/), 90 days by default, and an issuer may return something shorter. Nothing errors either. A renewal every four days is fewer than two a week, under Let's Encrypt's limit of [5 certificates per identical name set every 7 days](https://letsencrypt.org/docs/rate-limits/#new-certificates-per-exact-set-of-identifiers). The symptom is roughly 90 issuances a year where there were 12. The cert-manager docs [recommend `renewBeforePercentage`](https://cert-manager.io/docs/usage/certificate/), which is computed from the issued certificate; at `33` it renewed on days 60.3, 42.9 and 30.2 in the same test.
+
+## ARI pulls renewals forward, and often cannot push them back
+
+ARI is often described as the CA taking over scheduling. That depends on how the client combines the CA's suggested window with local settings.
+
+- **certbot** renews if the ARI time has passed, and otherwise [still checks `renew_before_expiry`](https://github.com/certbot/certbot/blob/v5.12.1/certbot/src/certbot/_internal/renewal.py#L476). Either condition is enough.
+- **lego 5** applies its day-based check [whenever ARI has not asked for renewal](https://github.com/go-acme/lego/blob/v5.10.3/cmd/cmd_run_renew.go#L85), so `--renew-days 60` still fires early.
+- **acme.sh 3.1.8** treats an explicit `--days` as pinned. Its [source comment](https://github.com/acmesh-official/acme.sh/blob/3.1.8/acme.sh#L2139) says the CA "can still pull an urgent renewal forward, but it can never push a pinned renewal back".
+- **cert-manager** is the exception. With ARI active, the suggested window [replaces the `renewBefore` calculation](https://github.com/cert-manager/cert-manager/blob/v1.22.0/pkg/util/pki/renewaltime.go#L74). But ARI sits behind the `ACMEUseARI` feature gate, which is [alpha and off by default](https://github.com/cert-manager/cert-manager/blob/v1.22.0/internal/controller/feature/features.go#L246).
+
+The certbot case ran end to end against Pebble, which was configured to issue each lifetime and serve ARI, with `faketime` advancing the client's clock. With `renew_before_expiry = 60 days`, certbot left a 90-day certificate alone on day 5 and renewed it on day 31. It renewed a 64-day certificate on day 5 and a 45-day one on day 1, although the suggested window was weeks away.
+
+So enabling ARI, or upgrading to a client that has it, is a fix for settings that renew too late. Outside cert-manager, a setting that renews too early has to be deleted.
+
+## The dangerous late settings are old clients and a plausible Traefik edit
+
+acme.sh 3.1.2 has a [default of 60 days](https://github.com/acmesh-official/acme.sh/blob/3.1.2/acme.sh#L68) counted from issuance and no ARI support. On a 64-day certificate that schedules renewal on day 59, leaving five days to notice and fix a failure. On a 45-day certificate it schedules renewal 14 days after expiry.
+
+Upgrading helps even with files the old version wrote. In a Pebble run, 3.1.2 issued a 64-day certificate with `--days 60`, and the clock was moved to day 45. The old client reported `Skipping. Next renewal time is:` a date still two weeks out. acme.sh 3.1.8, reading a copy of the same directory, fetched the ARI window, saw that it had passed and renewed.
+
+That rescue depends on ARI. With `NO_ARI=1`, 3.1.8 scheduled `--days 60` for day 59 on a 64-day certificate and day 44 (one day before expiry) on a 45-day one.
+
+Traefik 3.8.3 has a different trap. It does not derive its margin from the certificate. It [chooses a renewal margin from the configured `certificatesDuration`](https://github.com/traefik/traefik/blob/v3.8.3/pkg/provider/acme/provider.go#L813), which [defaults to 2160 hours](https://doc.traefik.io/traefik/reference/install-configuration/tls/certificate-resolvers/acme/). From 2160 hours up to a year, the margin is 30 days. Anything from 720 up to 2159 hours selects a 10-day margin. The documentation suggests changing the value for certificates with custom durations, and an operator who reads about 64-day certificates and updates the value to `1536` to match moves renewal from day 34 to day 54. Leave the default in place for the `classic` profile.
+
+Traefik 3.8.3 has no ARI support. A [pull request adding it](https://github.com/traefik/traefik/pull/13814) was still open when this was written, and its description says the time-based period would still apply, "so ARI can only bring a renewal forward".
+
+## What these measurements do not cover
+
+The table reports when a renewal becomes due, not when it runs. Cron or timer frequency adds delay, and certbot and acme.sh only act when something invokes them.
+
+Only certbot and acme.sh were run against an ACME server. The cert-manager, CertMagic, lego and Traefik numbers come from calling each project's own decision function (Traefik's copied verbatim into a standalone module), not from a deployed controller or proxy. cert-manager renewal windows and CertMagic's emergency thresholds were left out.
+
+Pebble centres its ARI window two thirds of the way through the lifetime. Let's Encrypt chooses its own windows and can move them, for example ahead of a mass revocation, which is the strongest reason to keep ARI on. [ARI-coordinated renewals are also exempt from rate limits](https://letsencrypt.org/docs/rate-limits/#ari-renewals).
+
+Finally, all of this concerns Let's Encrypt profiles. Other certificate authorities and private issuers set their own lifetimes.
+
+## What to change before February 10
+
+Search configuration repositories and hosts for the settings that hold absolute numbers. This command covers a directory of manifests, unit files and client config:
+
+```bash
+grep -rnE 'renewBefore:|certificatesDuration|renew_before_expiry|Le_RenewalDays|NO_ARI|--days|--renew-days' .
+```
+
+Point it at `/etc/letsencrypt/renewal/` and `~/.acme.sh/` on hosts too, then apply these rules:
+
+1. Delete `renew_before_expiry`, `--days` and `--renew-days` overrides unless there is a written reason for them.
+2. In cert-manager, remove `renewBefore` or replace it with `renewBeforePercentage`.
+3. In Traefik, keep `certificatesDuration` at its default while on the `classic` profile.
+4. Upgrade acme.sh to a release with ARI, and remove `NO_ARI=1`.
+5. Set expiry alerts for 64-day certificates under about 18 days remaining (lego's jitter can leave that little), and derive them from the lifetime if you can.
+
+Then rehearse at the right length. Let's Encrypt staging has issued [64-day `classic` certificates since October 2026](https://community.letsencrypt.org/t/64-day-certificates-on-the-classic-profile-in-staging/252148). Issuance succeeding is only half the test: read the date the client scheduled next (cert-manager writes it to `status.renewalTime`, acme.sh to `Le_NextRenewTimeStr`) and check that it falls near day 43.
